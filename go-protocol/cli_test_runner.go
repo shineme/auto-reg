@@ -14,7 +14,7 @@ import (
 
 // CLI 运行平台覆盖（-platform / -cursor-count）。
 var (
-	cliPlatform   string
+	cliPlatform    string
 	cliCursorCount int
 )
 
@@ -200,6 +200,34 @@ func loadCLIConfig() Config {
 	}
 	if cliCursorCount > 0 {
 		cfg.CursorCount = cliCursorCount
+	}
+	// CF 的卡号允许用环境变量临时覆盖：
+	// 卡被 CF 风控要换卡时，改一下环境变量就能接着跑，
+	// 不用去动 config.json（那个文件里还有别的配置，怕改坏）。
+	// MINIMAX_CF_CARD / _EXP / _CVC / _NAME / _ADDR / _CITY / _STATE / _ZIP
+	if v := strings.TrimSpace(os.Getenv("MINIMAX_CF_CARD")); v != "" {
+		cfg.CFCardNumber = v
+	}
+	if v := strings.TrimSpace(os.Getenv("MINIMAX_CF_EXP")); v != "" {
+		cfg.CFCardExpiry = v
+	}
+	if v := strings.TrimSpace(os.Getenv("MINIMAX_CF_CVC")); v != "" {
+		cfg.CFCardCVC = v
+	}
+	if v := strings.TrimSpace(os.Getenv("MINIMAX_CF_NAME")); v != "" {
+		cfg.CFCardName = v
+	}
+	if v := strings.TrimSpace(os.Getenv("MINIMAX_CF_ADDR")); v != "" {
+		cfg.CFCardAddress1 = v
+	}
+	if v := strings.TrimSpace(os.Getenv("MINIMAX_CF_CITY")); v != "" {
+		cfg.CFCardCity = v
+	}
+	if v := strings.TrimSpace(os.Getenv("MINIMAX_CF_STATE")); v != "" {
+		cfg.CFCardState = v
+	}
+	if v := strings.TrimSpace(os.Getenv("MINIMAX_CF_ZIP")); v != "" {
+		cfg.CFCardZip = v
 	}
 	return cfg
 }

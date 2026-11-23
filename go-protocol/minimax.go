@@ -44,7 +44,6 @@ type MiniMaxClient struct {
 	yySuffix      string
 }
 
-
 func NewMiniMaxClient(dialer *ProxyDialer, bridgeAddr, signatureSalt, yySuffix string) *MiniMaxClient {
 	var client *http.Client
 	if dialer != nil && dialer.Enabled() {
@@ -70,6 +69,24 @@ func (m *MiniMaxClient) SetCookies(c map[string]string) {
 		if k != "" && v != "" {
 			m.cookies[k] = v
 		}
+	}
+}
+
+// ReplaceSession 整体替换会话标识（cookies + uuid）。
+//
+// 不能只用 SetCookies：Akamai 的 _abck / bm_sz 是和出口 IP 绑定的，
+// 换出口重取票据后如果还留着旧 IP 的 cookie，
+// 新票据 + 旧 Akamai cookie 一起发，服务端必然判为无效（1200063）。
+// 所以这里先把旧 cookie 清空，再整体换成新会话的。
+func (m *MiniMaxClient) ReplaceSession(cookies map[string]string, uuid string) {
+	m.cookies = map[string]string{}
+	for k, v := range cookies {
+		if k != "" && v != "" {
+			m.cookies[k] = v
+		}
+	}
+	if strings.TrimSpace(uuid) != "" {
+		m.uuid = strings.TrimSpace(uuid)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -277,6 +278,8 @@ func (r *ProtocolRunner) workerLoop(ctx context.Context, cfg Config, workerID in
 	}
 	dialer.SetOptionsEx(splitRegions(cfg.ProxyRegionRotate), cfg.ProxySessTime, parseProxyStyle(cfg.ProxyStyle),
 		cfg.ProxyState, cfg.StickyEnabled(), cfg.ProxyRotateSession)
+	// 微软登录 / Graph 走直连（见 config.applyDefaults 的说明）。
+	dialer.SetDirectHosts(cfg.ProxyDirectHosts)
 	if len(splitRegions(cfg.ProxyRegionRotate)) > 0 {
 		r.emitLog("info", fmt.Sprintf("[%d] 代理区域轮换已启用: %s（风格=%s, sessTime=%d 分钟, sticky=%v）", workerID, cfg.ProxyRegionRotate, cfg.ProxyStyle, cfg.ProxySessTime, cfg.StickyEnabled()))
 	}
@@ -298,31 +301,13 @@ func (r *ProtocolRunner) workerLoop(ctx context.Context, cfg Config, workerID in
 		watcher = &poolWatcher{path: proxyPoolPath(cfg)}
 	}
 
-	var bridge *LocalHTTPBridge
-	bridgeAddr := ""
-	if cfg.TicketMode == "cdp" && dialer.Enabled() && !cfg.CaptchaDirect {
-		bridge, bridgeAddr, err = StartLocalHTTPBridgeWithDialer(dialer)
-		if err != nil {
-			r.emitLog("error", fmt.Sprintf("[%d] 启动本地代理桥失败: %s", workerID, err.Error()))
-			return
-		}
-		defer bridge.Close()
-	}
-
-	var ticketProvider TicketProvider
-	if cfg.TicketMode == "external" {
-		ticketProvider = &ExternalTicketProvider{
-			Endpoint: cfg.ExternalTicketURL,
-			HTTP:     dialer.HTTPClient(60 * time.Second),
-		}
-	} else {
-		ticketProvider = &PureGoCDPTicketProvider{
-			ChromePath:  cfg.ChromePath,
-			ProxyBridge: bridgeAddr,
-			SiteKey:     cfg.RecaptchaSiteKey,
-			ProfileRoot: filepath.Join(cfg.OutputDir, "chrome-profiles"),
-		}
-	}
+	// 每个账号独立一套「代理会话 + 代理桥 + Chrome」。
+	//
+	// 参考实现（scripts/minimax-fast-batch.mjs）：
+	//   createStickyProxyBridge() 给每个账号起一个独立的 sticky 代理桥，
+	//   startCdpBrowser() 再用这个桥起一个独立 Chrome。
+	// 之前 Go 版是所有账号共用一个 dialer + 一个桥，
+	// Akamai cookie 在账号之间互相污染，服务端判 1200063。
 
 	for {
 		if ctx.Err() != nil {
@@ -336,7 +321,7 @@ func (r *ProtocolRunner) workerLoop(ctx context.Context, cfg Config, workerID in
 		}
 
 		attempt := int(atomic.AddInt64(&r.attemptSeq, 1))
-		res := r.runOne(ctx, cfg, dialer, bridgeAddr, panel, ticketProvider, store, watcher, workerID, attempt)
+		res := r.runOne(ctx, cfg, dialer, panel, store, watcher, workerID, attempt)
 		r.mu.Lock()
 		if res.OK {
 			r.summary.Succeeded++
@@ -377,7 +362,45 @@ func (r *ProtocolRunner) setStage(stage, email string, worker int) {
 	r.emitState()
 }
 
-func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDialer, bridgeAddr string, panel *PanelClient, tp TicketProvider, store *HotmailPoolStore, watcher *poolWatcher, workerID, attempt int) AccountResult {
+// probeExitIP 用协议客户端（走和发码完全相同的通道）查一次出口 IP。
+// 只用于排障：对比它和取票浏览器的 IP 是否一致。
+// 不一致时 reCAPTCHA / Akamai 会把票据判为无效（1200063）。
+func probeExitIP(ctx context.Context, mm *MiniMaxClient) string {
+	if mm == nil || mm.http == nil {
+		return ""
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, "https://api.ipify.org?format=json", nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := mm.http.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	text := string(raw)
+	start := strings.Index(text, `"ip"`)
+	if start < 0 {
+		return ""
+	}
+	rest := text[start:]
+	colon := strings.Index(rest, ":")
+	if colon < 0 {
+		return ""
+	}
+	rest = strings.TrimSpace(rest[colon+1:])
+	rest = strings.TrimPrefix(rest, `"`)
+	end := strings.Index(rest, `"`)
+	if end < 0 {
+		return ""
+	}
+	return strings.TrimSpace(rest[:end])
+}
+
+func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDialer, panel *PanelClient, store *HotmailPoolStore, watcher *poolWatcher, workerID, attempt int) AccountResult {
 	res := AccountResult{
 		Attempt:   attempt,
 		CreatedAt: time.Now().Format(time.RFC3339),
@@ -389,8 +412,45 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 			r.emitLog("info", fmt.Sprintf("[%d] 节点池已热更新：%d 个存活节点", workerID, len(specs)))
 		}
 	}
-	if dialer != nil {
-		dialer.RotateSession()
+	// 每个账号一套独立出口：独立 dialer（独立 sticky 会话）+ 独立代理桥。
+	//
+	// 参考实现（scripts/minimax-fast-batch.mjs）：
+	//   createStickyProxyBridge(index) 给每个账号起一个独立代理桥，
+	//   startCdpBrowser(profileDir, localProxy) 用这个桥起独立 Chrome。
+	// 所有账号共用一个 dialer/桥时，Akamai cookie 会互相污染。
+	var accountDialer *ProxyDialer = dialer
+	var accountBridge *LocalHTTPBridge
+	bridgeAddr := ""
+	if dialer != nil && dialer.Enabled() {
+		if nd, cerr := dialer.CloneNewSession(); cerr == nil {
+			accountDialer = nd
+		} else {
+			r.emitLog("info", fmt.Sprintf("[%d] 克隆独立代理会话失败，沿用共享会话: %v", workerID, cerr))
+		}
+	}
+	if cfg.TicketMode == "cdp" && accountDialer.Enabled() && !cfg.CaptchaDirect {
+		var berr error
+		accountBridge, bridgeAddr, berr = StartLocalHTTPBridgeWithDialer(accountDialer)
+		if berr != nil {
+			r.emitLog("error", fmt.Sprintf("[%d] 启动本地代理桥失败: %s", workerID, berr.Error()))
+			return AccountResult{Attempt: attempt, CreatedAt: time.Now().Format(time.RFC3339), Error: berr.Error()}
+		}
+		defer accountBridge.Close()
+	}
+	r.emitLog("info", fmt.Sprintf("[%d] 出口会话=%s 代理桥=%s", workerID, accountDialer.SessionKey(), bridgeAddr))
+	var tp TicketProvider
+	if cfg.TicketMode == "external" {
+		tp = &ExternalTicketProvider{
+			Endpoint: cfg.ExternalTicketURL,
+			HTTP:     accountDialer.HTTPClient(60 * time.Second),
+		}
+	} else {
+		tp = &PureGoCDPTicketProvider{
+			ChromePath:  cfg.ChromePath,
+			ProxyBridge: bridgeAddr,
+			SiteKey:     cfg.RecaptchaSiteKey,
+			ProfileRoot: filepath.Join(cfg.OutputDir, "chrome-profiles"),
+		}
 	}
 
 	var hotmailAcc *HotmailAccount
@@ -438,16 +498,21 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 	}
 	res.UserCode = signIn.Code
 	res.SignInID = signIn.ID
+	// login_redirect 用面板给的 URL 的 path+query 原值，
+	// 和参考实现（scripts/minimax-fast-batch.mjs）完全一致。
+	// 少了参数（比如 client_id / redirect_uri）会让后续登录跳转失败。
 	loginRedirect := "/oauth-authorize?user_code=" + url.QueryEscape(signIn.Code)
 	if parsedURL, err := url.Parse(signIn.URL); err == nil && parsedURL != nil {
-		q := parsedURL.Query()
-		if code := strings.TrimSpace(q.Get("user_code")); code != "" {
-			loginRedirect = "/oauth-authorize?user_code=" + url.QueryEscape(code)
+		if parsedURL.Path != "" {
+			loginRedirect = parsedURL.Path
+			if parsedURL.RawQuery != "" {
+				loginRedirect += "?" + parsedURL.RawQuery
+			}
 		}
 	}
 
 	r.setStage("获取风控票据", res.Email, workerID)
-	ticketRes, err := tp.AcquireTicket(ctx, res.Email, signIn.Code)
+	ticketRes, err := tp.AcquireTicket(ctx, res.Email, signIn.Code, signIn.URL)
 	if err != nil {
 		// 取票据失败多为代理节点不响应（i/o timeout / connection reset），
 		// 属于可恢复错误：换出口重试，而不是直接放弃这个邮箱。
@@ -461,13 +526,13 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 			r.emitLog("info", fmt.Sprintf("[%s] 取票据失败（%v），换出口重试 %d/3", res.Email, err, retry))
 			if dialer != nil {
 				// 这个出口连不上 Google，摘掉它，别再轮回到。
-				if name := dialer.MarkCurrentNodeDead(); name != "" {
+				if name := accountDialer.MarkCurrentNodeDead(); name != "" {
 					r.emitLog("info", fmt.Sprintf("[%s] 摘除失效节点：%s", res.Email, name))
 				}
-				dialer.RotateSession()
+				accountDialer.RotateSession()
 			}
 			time.Sleep(2 * time.Second)
-			ticketRes, err = tp.AcquireTicket(ctx, res.Email, signIn.Code)
+			ticketRes, err = tp.AcquireTicket(ctx, res.Email, signIn.Code, signIn.URL)
 		}
 	}
 	if err != nil {
@@ -482,7 +547,7 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 	if cfg.CaptchaDirect {
 		mm = NewMiniMaxClient(nil, "", cfg.SignatureSalt, cfg.YySuffix)
 	} else {
-		mm = NewMiniMaxClient(dialer, bridgeAddr, cfg.SignatureSalt, cfg.YySuffix)
+		mm = NewMiniMaxClient(accountDialer, bridgeAddr, cfg.SignatureSalt, cfg.YySuffix)
 	}
 	mm.SetTimezone(cfg.TimezoneID)
 	mm.SetCookies(ticketRes.Cookies)
@@ -494,6 +559,9 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 		cookieNames = append(cookieNames, name)
 	}
 	r.emitLog("info", fmt.Sprintf("票据长度=%d cookies=%v uuid=%v", len(ticketRes.Ticket), cookieNames, ticketRes.UUID != ""))
+	if ticketRes.ExitIP != "" {
+		r.emitLog("info", fmt.Sprintf("[%s] 取票出口 IP=%s", res.Email, ticketRes.ExitIP))
+	}
 	if ticketRes.Cookies["_abck"] == "" {
 		r.emitLog("info", "警告：当前会话缺少 _abck，发码可能被拒")
 	}
@@ -524,6 +592,12 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 
 	r.setStage("发送邮箱验证码", res.Email, workerID)
 	sendStartedAt := time.Now()
+	// 发码前记一下协议侧的出口 IP，和取票浏览器 IP 对比。
+	// 两者不一致时 reCAPTCHA / Akamai 会判 1200063。
+	r.emitLog("info", fmt.Sprintf("[%s] 发码前出口会话=%s", res.Email, accountDialer.SessionKey()))
+	if probeIP := probeExitIP(ctx, mm); probeIP != "" {
+		r.emitLog("info", fmt.Sprintf("[%s] 发码出口 IP=%s（取票 %s）", res.Email, probeIP, ticketRes.ExitIP))
+	}
 	sendErr := mm.SendCode(ctx, res.Email, ticketRes.Ticket)
 	for attempt := 1; attempt <= 3 && sendErr != nil; attempt++ {
 		needRetry := strings.Contains(sendErr.Error(), "1200063")
@@ -534,15 +608,42 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 		if ctx.Err() != nil {
 			break
 		}
-		// 1200063 多半是出口 IP 被 reCAPTCHA 判负，换出口才有意义；
-		// 同一节点原地重取票据基本还是被拒。
-		if dialer != nil {
-			dialer.RotateSession()
+		// 1200063 是「票据无效」：换出口后必须重建整条链路
+		// （新的 sticky 会话 + 新的代理桥 + 新的 Chrome + 新的协议客户端），
+		// 只转一下 session 而沿用旧桥的话，Chrome 和发码请求的出口对不上，
+		// 新票据照样被判无效。
+		if accountDialer != nil {
+			if nd, cerr := accountDialer.CloneNewSession(); cerr == nil {
+				accountDialer = nd
+			} else {
+				accountDialer.RotateSession()
+			}
+			if accountBridge != nil {
+				_ = accountBridge.Close()
+				accountBridge = nil
+			}
+			if cfg.TicketMode == "cdp" && accountDialer.Enabled() && !cfg.CaptchaDirect {
+				nb, nbAddr, aerr := StartLocalHTTPBridgeWithDialer(accountDialer)
+				if aerr == nil {
+					accountBridge = nb
+					bridgeAddr = nbAddr
+				}
+			}
 			time.Sleep(1500 * time.Millisecond)
 		}
-		ticket2, terr := tp.AcquireTicket(ctx, res.Email, signIn.Code)
+		// 取票器也要换成新桥（新的出口）。
+		if cdpTP, ok := tp.(*PureGoCDPTicketProvider); ok {
+			cdpTP.ProxyBridge = bridgeAddr
+		}
+		// 协议客户端也换成新桥：它的 http client 绑定了旧的本地桥地址。
+		if mm != nil && accountDialer.Enabled() {
+			mm.http = NewMiniMaxClient(accountDialer, bridgeAddr, cfg.SignatureSalt, cfg.YySuffix).http
+		}
+		ticket2, terr := tp.AcquireTicket(ctx, res.Email, signIn.Code, signIn.URL)
 		if terr == nil && ticket2 != nil && strings.TrimSpace(ticket2.Ticket) != "" {
-			mm.SetCookies(ticket2.Cookies)
+			// 整体替换会话：Akamai cookie（_abck / bm_sz）绑定出口 IP，
+			// 换 IP 后必须连旧的一起丢掉，否则新票据 + 旧 cookie 一定被判无效。
+			mm.ReplaceSession(ticket2.Cookies, ticket2.UUID)
 			sendErr = mm.SendCode(ctx, res.Email, ticket2.Ticket)
 			continue
 		}
@@ -564,19 +665,9 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 	r.setStage("轮询邮箱验证码", res.Email, workerID)
 	var verifyCode string
 	if cfg.MailMode == "hotmail" {
-		var mailHTTP *http.Client
-		if cfg.MailViaProxy && dialer != nil && dialer.Enabled() {
-			mailHTTP = dialer.HTTPClient(25 * time.Second)
-		} else {
-			mailHTTP = &http.Client{
-				Timeout: 35 * time.Second,
-				Transport: &http.Transport{
-					TLSHandshakeTimeout:   25 * time.Second,
-					ResponseHeaderTimeout: 25 * time.Second,
-					DisableKeepAlives:     true,
-				},
-			}
-		}
+		// 取信直连：微软登录 / Graph 经住宅代理会有约 25% 概率返回明文 HTTP，
+		// 直接把整轮取码打挂（server gave HTTP response to HTTPS client）。
+		mailHTTP := NewHotmailHTTPClient(35 * time.Second)
 		// 轮询窗口给足：前面可能已经因为换出口重试过好几次，
 		// 90 秒窗口容易在邮件到达前就超时，然后误报"没收到验证码"。
 		verifyCode, err = PollHotmailCode(ctx, mailHTTP, hotmailAcc, sendStartedAt.Add(-120*time.Second), 180*time.Second)
@@ -625,9 +716,9 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 			break
 		}
 		r.emitLog("info", fmt.Sprintf("[%s] 1200058(密码被拒)，第 %d 次重试：换出口 IP（固定密码模式不换密码）", res.Email, attempt))
-		if dialer != nil && dialer.Enabled() {
-			dialer.RotateSession()
-			mm.http = NewMiniMaxClient(dialer, bridgeAddr, cfg.SignatureSalt, cfg.YySuffix).http
+		if accountDialer != nil && accountDialer.Enabled() {
+			accountDialer.RotateSession()
+			mm.http = NewMiniMaxClient(accountDialer, bridgeAddr, cfg.SignatureSalt, cfg.YySuffix).http
 		}
 		time.Sleep(2 * time.Second)
 	}
@@ -639,19 +730,7 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 			if codeErr != nil && strings.Contains(codeErr.Error(), "1200059") {
 				r.emitLog("info", fmt.Sprintf("[%s] verification code expired, re-sending code then retry 21", res.Email))
 				if sendErr2 := mm.SendCode(ctx, res.Email, ticketRes.Ticket); sendErr2 == nil {
-					var mailHTTP *http.Client
-					if cfg.MailViaProxy && dialer != nil && dialer.Enabled() {
-						mailHTTP = dialer.HTTPClient(25 * time.Second)
-					} else {
-						mailHTTP = &http.Client{
-							Timeout: 35 * time.Second,
-							Transport: &http.Transport{
-								TLSHandshakeTimeout:   25 * time.Second,
-								ResponseHeaderTimeout: 25 * time.Second,
-								DisableKeepAlives:     true,
-							},
-						}
-					}
+					mailHTTP := NewHotmailHTTPClient(35 * time.Second)
 					if newCode, perr := PollHotmailCode(ctx, mailHTTP, hotmailAcc, time.Now().Add(-90*time.Second), 90*time.Second); perr == nil {
 						codeErr = mm.CodeOnlyLogin(ctx, res.Email, newCode, loginRedirect)
 					} else {
@@ -678,7 +757,6 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 			return res
 		}
 	}
-
 
 	r.setStage("设备授权审批", res.Email, workerID)
 	panel.CeremonyLock()

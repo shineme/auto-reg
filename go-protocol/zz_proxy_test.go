@@ -63,11 +63,11 @@ func TestZooProxyUsername(t *testing.T) {
 		t.Fatalf("zoo username wrong: %s", u)
 	}
 	if contains(u, "nKYCezDN") {
-	t.Fatalf("fixed sid should be replaced: %s", u)
+		t.Fatalf("fixed sid should be replaced: %s", u)
 	}
 	if !contains(u, "region-Rand") {
-	t.Fatalf("region should be kept when no rotation configured: %s", u)
-}
+		t.Fatalf("region should be kept when no rotation configured: %s", u)
+	}
 	// 指定国家时应替换 region-Rand
 	p2, _ := NewProxyDialer("socks5://5v8rrjwzio51283-region-Rand-sid-nKYCezDN-t-10:jjxqd63c@us-eu.zooproxy.com:5000")
 	p2.SetOptionsEx([]string{"JP"}, 10, StyleAuto, "", true, true)

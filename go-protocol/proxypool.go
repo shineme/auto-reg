@@ -92,18 +92,18 @@ func parseLocalPorts(spec string) []int {
 			continue
 		}
 		if strings.Contains(part, "-") {
-		segs := strings.SplitN(part, "-", 2)
-		lo, err1 := strconv.Atoi(strings.TrimSpace(segs[0]))
-		hi, err2 := strconv.Atoi(strings.TrimSpace(segs[1]))
-		if err1 != nil || err2 != nil || lo <= 0 || hi < lo || hi-lo > 5000 {
-			continue
-		}
-		for p := lo; p <= hi; p++ {
-			if !seen[p] {
-				seen[p] = true
-				out = append(out, p)
+			segs := strings.SplitN(part, "-", 2)
+			lo, err1 := strconv.Atoi(strings.TrimSpace(segs[0]))
+			hi, err2 := strconv.Atoi(strings.TrimSpace(segs[1]))
+			if err1 != nil || err2 != nil || lo <= 0 || hi < lo || hi-lo > 5000 {
+				continue
 			}
-		}
+			for p := lo; p <= hi; p++ {
+				if !seen[p] {
+					seen[p] = true
+					out = append(out, p)
+				}
+			}
 			continue
 		}
 		p, err := strconv.Atoi(part)
@@ -372,6 +372,16 @@ func CheckProxyNode(ctx context.Context, node ProxyNodeInfo, checkURL string) Pr
 	if gerr := probeGoogleViaNode(ctx, node, mode); gerr != nil {
 		node.Alive = false
 		node.Error = "google 探测失败: " + gerr.Error()
+		node.ExitIP = ""
+		node.Dial = ""
+		return node
+	}
+	// 三次校验：Turnstile 脚本能不能拉到。
+	// 拉不到时登录页的人机验证组件根本不会初始化，
+	// 页面永远停在「需要确认你是真人」，看起来像被风控，其实是节点网络不通。
+	if terr := probeTurnstileViaNode(ctx, node, mode); terr != nil {
+		node.Alive = false
+		node.Error = "turnstile 探测失败: " + terr.Error()
 		node.ExitIP = ""
 		node.Dial = ""
 		return node
@@ -715,4 +725,3 @@ func (w *poolWatcher) refresh() ([]proxyNodeSpec, bool) {
 	w.specs = specs
 	return specs, true
 }
-

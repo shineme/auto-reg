@@ -73,3 +73,15 @@ _cj.txt
 _*.py
 _*.txt
 _*.html
+# Go 侧的临时补丁脚本与构建产物，不入库
+go-protocol/patch*.py
+go-protocol/fix*.py
+go-protocol/*.bak
+go-protocol/build/
+go-protocol/assets/
+go-protocol/frontend/dist/
+go-protocol/zz_stickyip_test.go
+__pycache__/
+*.log
+go-protocol/tmps3/
+go-protocol/*.ps1

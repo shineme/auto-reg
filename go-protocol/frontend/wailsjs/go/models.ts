@@ -72,6 +72,30 @@ export namespace main {
 		    return a;
 		}
 	}
+	export class CFProgress {
+	    target: number;
+	    succeeded: number;
+	    failed: number;
+	    currentEmail: string;
+	    running: boolean;
+	    updatedAt: string;
+	    lastResult: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new CFProgress(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.target = source["target"];
+	        this.succeeded = source["succeeded"];
+	        this.failed = source["failed"];
+	        this.currentEmail = source["currentEmail"];
+	        this.running = source["running"];
+	        this.updatedAt = source["updatedAt"];
+	        this.lastResult = source["lastResult"];
+	    }
+	}
 	export class Config {
 	    panelBase: string;
 	    panelKey: string;
@@ -109,6 +133,18 @@ export namespace main {
 	    platformMode: string;
 	    cursorCount: number;
 	    cursorWorkers: number;
+	    cfCount: number;
+	    cfStudioBase?: string;
+	    cfStudioKey?: string;
+	    cfBindCard?: boolean;
+	    cfCardNumber?: string;
+	    cfCardExpiry?: string;
+	    cfCardCvc?: string;
+	    cfCardName?: string;
+	    cfCardAddress1?: string;
+	    cfCardCity?: string;
+	    cfCardState?: string;
+	    cfCardZip?: string;
 	    captchaDirect: boolean;
 	    mailViaProxy: boolean;
 	    signinAfterRegister: boolean;
@@ -162,6 +198,18 @@ export namespace main {
 	        this.platformMode = source["platformMode"];
 	        this.cursorCount = source["cursorCount"];
 	        this.cursorWorkers = source["cursorWorkers"];
+	        this.cfCount = source["cfCount"];
+	        this.cfStudioBase = source["cfStudioBase"];
+	        this.cfStudioKey = source["cfStudioKey"];
+	        this.cfBindCard = source["cfBindCard"];
+	        this.cfCardNumber = source["cfCardNumber"];
+	        this.cfCardExpiry = source["cfCardExpiry"];
+	        this.cfCardCvc = source["cfCardCvc"];
+	        this.cfCardName = source["cfCardName"];
+	        this.cfCardAddress1 = source["cfCardAddress1"];
+	        this.cfCardCity = source["cfCardCity"];
+	        this.cfCardState = source["cfCardState"];
+	        this.cfCardZip = source["cfCardZip"];
 	        this.captchaDirect = source["captchaDirect"];
 	        this.mailViaProxy = source["mailViaProxy"];
 	        this.signinAfterRegister = source["signinAfterRegister"];
@@ -346,6 +394,8 @@ export namespace main {
 	    miniMaxRunning: boolean;
 	    supervised: boolean;
 	    cursorRunning: boolean;
+	    cfTask: boolean;
+	    cfProgress: CFProgress;
 	    cursorProgress: CursorProgress;
 	
 	    static createFrom(source: any = {}) {
@@ -361,6 +411,8 @@ export namespace main {
 	        this.miniMaxRunning = source["miniMaxRunning"];
 	        this.supervised = source["supervised"];
 	        this.cursorRunning = source["cursorRunning"];
+	        this.cfTask = source["cfTask"];
+	        this.cfProgress = this.convertValues(source["cfProgress"], CFProgress);
 	        this.cursorProgress = this.convertValues(source["cursorProgress"], CursorProgress);
 	    }
 	

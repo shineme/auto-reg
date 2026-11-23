@@ -84,6 +84,22 @@
               <span class="qi-icon">\u25a0</span>
               <span class="qi-text"><b>停止 Cursor 绑定</b><span>结束当前绑定流程</span></span>
             </button>
+            <button class="queue-item" data-cmd="cf-bind">
+              <span class="qi-icon">⚙</span>
+              <span class="qi-text"><b>注册 Cloudflare + R2</b><span>号池取 Hotmail 接码，录后建 bucket + S3 token</span></span>
+            </button>
+            <button class="queue-item" data-cmd="cf-register">
+              <span class="qi-icon">＋</span>
+              <span class="qi-text"><b>只注册 Cloudflare 账号</b><span>不绑卡不付费，先把号囤下来，之后再补 R2</span></span>
+            </button>
+            <button class="queue-item" data-cmd="cf-fill">
+              <span class="qi-icon">⟳</span>
+              <span class="qi-text"><b>给已有账号补 R2</b><span>开 R2 + 建 bucket + S3 token + 入库面板</span></span>
+            </button>
+            <button class="queue-item" data-cmd="cf-stop">
+              <span class="qi-icon">■</span>
+              <span class="qi-text"><b>停止 CF 批量</b><span>发出停止信号</span></span>
+            </button>
             <button class="queue-item" data-cmd="fetch-sub">
               <span class="qi-icon">⟳</span>
               <span class="qi-text"><b>拉取订阅</b><span>更新代理节点池</span></span>
@@ -265,11 +281,24 @@
               <option value="minimax">仅 MiniMax 注册</option>
               <option value="cursor">仅 Cursor 绑定</option>
               <option value="both">MiniMax + Cursor 同时跑</option>
+              <option value="cloudflare">Cloudflare + R2 注册</option>
             </select>
           </div>
           <div class="grid2">
             <div class="field"><label for="cursorCount">Cursor 目标数量</label><input id="cursorCount" type="number" min="1" max="5000" /></div>
-            <div class="field"><label for="cursorWorkers">Cursor 并发线程 <em>0=每个面板 1 个</em></label><input id="cursorWorkers" type="number" min="0" max="16" placeholder="默认按面板数" /></div>
+            <div class="field"><label for="cursorWorkers">Cursor 并发线程 <em>0=每个面板 1 个</em></label><input id="cursorWorkers" type="number" min="0" max="16" placeholder="默认按面板数" />
+            <div class="field"><label for="cfCount">Cloudflare 目标数量 <em>+ 开通 R2</em></label><input id="cfCount" type="number" min="1" max="5000" /></div></div>
+          </div>
+          <label class="switch"><input type="checkbox" id="cfBindCard" /><span class="track"></span><span class="sw-text">Cloudflare 开通 R2 时绑卡<em>失败不影响 R2 使用</em></span></label>
+          <div class="grid2">
+            <div class="field"><label for="cfCardNumber">卡号</label><input id="cfCardNumber" spellcheck="false" placeholder="5854151838" /></div>
+            <div class="field"><label for="cfCardExpiry">有效期 <em>MM/YY</em></label><input id="cfCardExpiry" placeholder="03/28" /></div>
+            <div class="field"><label for="cfCardCvc">CVC</label><input id="cfCardCvc" placeholder="369" /></div>
+            <div class="field"><label for="cfCardName">持卡人姓名</label><input id="cfCardName" placeholder="Maurizio Clemente" /></div>
+            <div class="field"><label for="cfCardAddress1">地址</label><input id="cfCardAddress1" placeholder="152 Vinton rd" /></div>
+            <div class="field"><label for="cfCardCity">城市</label><input id="cfCardCity" placeholder="Rochester" /></div>
+            <div class="field"><label for="cfCardState">州</label><input id="cfCardState" placeholder="NY" /></div>
+            <div class="field"><label for="cfCardZip">邮编</label><input id="cfCardZip" placeholder="14622" /></div>
           </div>
             <div class="field"><label for="timezoneId">签到时区 <em>timezone_id</em></label><input id="timezoneId" placeholder="Asia/Shanghai" spellcheck="false" /></div>
           </div>

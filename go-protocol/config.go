@@ -50,29 +50,51 @@ type Config struct {
 	// ProxyPoolCheckURL: 测活用的出口 IP 回显地址。
 	ProxyPoolCheckURL string `json:"proxyPoolCheckUrl"`
 	// ProxyLocalPorts: 本地代理端口池（如 sing-box 的 18001-18165），每个端口一个出口 IP。
-	ProxyLocalPorts string `json:"proxyLocalPorts"`
-	TicketMode              string   `json:"ticketMode"` // "cdp" or "external"
-	ExternalTicketURL       string   `json:"externalTicketUrl"`
-	Count                   int      `json:"count"`
-	Workers                 int      `json:"workers"`
+	ProxyLocalPorts   string `json:"proxyLocalPorts"`
+	TicketMode        string `json:"ticketMode"` // "cdp" or "external"
+	ExternalTicketURL string `json:"externalTicketUrl"`
+	// TicketWarmProfile: 取票 Chrome 复用同一个 profile 目录。
+	//
+	// reCAPTCHA Enterprise / Akamai 会给「全新浏览器环境」打低分，
+	// 每次新建 profile 就等于每次换新环境，票据到了服务端被判 1200063。
+	// 参考实现（scripts/minimax-fast-batch.mjs）用的就是持久 profile。
+	TicketWarmProfile bool `json:"ticketWarmProfile"`
+	Count             int  `json:"count"`
+	Workers           int  `json:"workers"`
 	// PlatformMode: minimax / cursor / both —— 决定批量任务跑哪个平台。
 	PlatformMode string `json:"platformMode"`
 	// CursorCount: cursor 模式（或 both 模式）下目标绑定成功的 Cursor 账号数。
 	CursorCount int `json:"cursorCount"`
-// CursorWorkers: Cursor 绑定的并发线程数，0 = 每个面板一个线程。
-// 同一面板并发多个线程会互相抢占 user_code，建议不超过面板数。
-CursorWorkers int `json:"cursorWorkers"`
-	CaptchaDirect           bool     `json:"captchaDirect"`
-	MailViaProxy            bool     `json:"mailViaProxy"`
-	SigninAfterRegister     bool     `json:"signinAfterRegister"`
-	TimezoneID              string   `json:"timezoneId"`
-	ChromePath              string   `json:"chromePath"`
-	OutputDir               string   `json:"outputDir"`
-	SignatureSalt           string   `json:"signatureSalt"`
-	YySuffix                string   `json:"yySuffix"`
-	RecaptchaSiteKey        string   `json:"recaptchaSiteKey"`
+	// CursorWorkers: Cursor 绑定的并发线程数，0 = 每个面板一个线程。
+	// 同一面板并发多个线程会互相抢占 user_code，建议不超过面板数。
+	CursorWorkers int `json:"cursorWorkers"`
+	// CFCount: cloudflare 模式下目标注册成功的 Cloudflare 账号数。
+	CFCount int `json:"cfCount"`
+	// CFStudioBase / CFStudioKey: R2 Studio 入库地址与 r2s_ key（可选，留空不入库）。
+	CFStudioBase string `json:"cfStudioBase,omitempty"`
+	CFStudioKey  string `json:"cfStudioKey,omitempty"`
+	// CFBindCard: Cloudflare 开通 R2 时是否顺便绑卡（尽力而为，失败不阻断）。
+	CFBindCard bool `json:"cfBindCard,omitempty"`
+	// CFCard*：绑卡用的卡信息（一次性填写，保存在本地配置里）。
+	CFCardNumber        string `json:"cfCardNumber,omitempty"`
+	CFCardExpiry        string `json:"cfCardExpiry,omitempty"`
+	CFCardCVC           string `json:"cfCardCvc,omitempty"`
+	CFCardName          string `json:"cfCardName,omitempty"`
+	CFCardAddress1      string `json:"cfCardAddress1,omitempty"`
+	CFCardCity          string `json:"cfCardCity,omitempty"`
+	CFCardState         string `json:"cfCardState,omitempty"`
+	CFCardZip           string `json:"cfCardZip,omitempty"`
+	CaptchaDirect       bool   `json:"captchaDirect"`
+	MailViaProxy        bool   `json:"mailViaProxy"`
+	SigninAfterRegister bool   `json:"signinAfterRegister"`
+	TimezoneID          string `json:"timezoneId"`
+	ChromePath          string `json:"chromePath"`
+	OutputDir           string `json:"outputDir"`
+	SignatureSalt       string `json:"signatureSalt"`
+	YySuffix            string `json:"yySuffix"`
+	RecaptchaSiteKey    string `json:"recaptchaSiteKey"`
 	// FixedPassword 留空=随机强密码；填了则所有账号强制用该固定密码（用于排查 1200058 强度/残留问题）。
-	FixedPassword           string   `json:"fixedPassword"`
+	FixedPassword string `json:"fixedPassword"`
 }
 
 func DefaultConfig() Config {
@@ -91,6 +113,7 @@ func DefaultConfig() Config {
 		ProxyDirectHosts:        []string{"localhost", "127.0.0.1", "::1", "web.open-traffic.com"},
 		TicketMode:              "cdp",
 		ExternalTicketURL:       "",
+		TicketWarmProfile:       true,
 		Count:                   200,
 		Workers:                 1,
 		CaptchaDirect:           false,
@@ -191,6 +214,18 @@ func (cfg *Config) applyDefaults() {
 	if strings.TrimSpace(cfg.OutputDir) == "" {
 		cfg.OutputDir = d.OutputDir
 	}
+	// 环境变量优先：命令行跑单个动作时不用改配置文件就能指到别的产物目录。
+	if v := strings.TrimSpace(os.Getenv("MINIMAX_OUTPUT_DIR")); v != "" {
+		cfg.OutputDir = v
+	}
+	// MINIMAX_PROXY_URL 显式覆盖代理地址；设成空串表示强制直连（走本机真实 IP）。
+	// 用来在同一台机器上做「真实 IP vs 代理 IP」对照验证，不用来回改配置文件。
+	if v, ok := os.LookupEnv("MINIMAX_PROXY_URL"); ok {
+		cfg.ProxyURL = strings.TrimSpace(v)
+		if cfg.ProxyURL == "" {
+			cfg.ProxyPoolUse = false
+		}
+	}
 	if strings.TrimSpace(cfg.HotmailPool) == "" {
 		cfg.HotmailPool = filepath.Join(cfg.OutputDir, "hotmail-pool.json")
 	}
@@ -237,6 +272,10 @@ func (cfg *Config) applyDefaults() {
 	if cfg.CursorCount <= 0 {
 		cfg.CursorCount = 10
 	}
+	if cfg.CFCount <= 0 {
+		cfg.CFCount = 1
+	}
+
 	if cfg.ProxyPoolWorkers <= 0 {
 		cfg.ProxyPoolWorkers = 16
 	}
@@ -249,6 +288,37 @@ func (cfg *Config) applyDefaults() {
 	if cfg.ProxyDirectHosts == nil {
 		cfg.ProxyDirectHosts = d.ProxyDirectHosts
 	}
+	// 微软登录 / Graph 永远直连。
+	//
+	// 这两个接口不涉及风控（用 refresh_token 换 access_token），
+	// 但住宅代理转发过去会有相当比例的请求返回明文 HTTP 而不是隧道，
+	// Go 的 TLS 客户端直接报 "server gave HTTP response to HTTPS client"，
+	// 取码整轮失败。强制直连最稳。
+	cfg.ProxyDirectHosts = appendUniqueHost(cfg.ProxyDirectHosts,
+		"login.microsoftonline.com", "graph.microsoft.com")
+}
+
+// appendUniqueHost 往直连名单里补域名（已存在则跳过）。
+func appendUniqueHost(hosts []string, extra ...string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(hosts)+len(extra))
+	for _, h := range hosts {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	for _, h := range extra {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	return out
 }
 
 // normalizeSubscriptionURLs 允许同时填多个订阅地址（换行/逗号/分号分隔），统一存成多行文本。
@@ -261,6 +331,8 @@ func normalizePlatformMode(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "cursor":
 		return "cursor"
+	case "cloudflare", "cf", "r2":
+		return "cloudflare"
 	case "both":
 		return "both"
 	default:
@@ -280,11 +352,19 @@ func (cfg Config) RunCursor() bool {
 	return m == "cursor" || m == "both"
 }
 
+// RunCloudflare 是否需要跑 Cloudflare 注册任务。
+func (cfg Config) RunCloudflare() bool {
+	m := normalizePlatformMode(cfg.PlatformMode)
+	return m == "cloudflare"
+}
+
 // PlatformModeLabel 返回运行平台的中文标签。
 func (cfg Config) PlatformModeLabel() string {
 	switch normalizePlatformMode(cfg.PlatformMode) {
 	case "cursor":
 		return "仅 Cursor"
+	case "cloudflare":
+		return "仅 Cloudflare + R2"
 	case "both":
 		return "MiniMax + Cursor"
 	default:
@@ -295,7 +375,7 @@ func (cfg Config) PlatformModeLabel() string {
 // splitSubscriptionURLs 拆分多个订阅地址并去重（保序）。
 func splitSubscriptionURLs(raw string) []string {
 	parts := strings.FieldsFunc(raw, func(r rune) bool {
-	switch r {
+		switch r {
 		case '\n', '\r', ',', ';', '\t', ' ':
 			return true
 		}

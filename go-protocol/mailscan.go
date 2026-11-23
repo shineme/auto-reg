@@ -61,10 +61,10 @@ type MailInboxItem struct {
 
 // MailInboxView 某个邮箱的收件箱 + 垃圾邮箱实时列表。
 type MailInboxView struct {
-	Email  string          `json:"email"`
-	Items  []MailInboxItem `json:"items"`
-	TokenOK bool           `json:"tokenOk"`
-	Error  string          `json:"error,omitempty"`
+	Email   string          `json:"email"`
+	Items   []MailInboxItem `json:"items"`
+	TokenOK bool            `json:"tokenOk"`
+	Error   string          `json:"error,omitempty"`
 }
 
 // MailMessageFull 单封邮件的完整内容。
@@ -143,12 +143,12 @@ func fetchGraphItems(ctx context.Context, client *http.Client, acc *HotmailAccou
 		}
 		var list struct {
 			Value []struct {
-				ID             string `json:"id"`
-				Subject        string `json:"subject"`
-				ReceivedAt     string `json:"receivedDateTime"`
-				Preview        string `json:"bodyPreview"`
-				IsRead       bool   `json:"isRead"`
-				From           struct {
+				ID         string `json:"id"`
+				Subject    string `json:"subject"`
+				ReceivedAt string `json:"receivedDateTime"`
+				Preview    string `json:"bodyPreview"`
+				IsRead     bool   `json:"isRead"`
+				From       struct {
 					EmailAddress struct {
 						Address string `json:"address"`
 					} `json:"emailAddress"`
@@ -241,7 +241,7 @@ func GetMailMessage(ctx context.Context, poolPath, email, messageID string, viaP
 					Address string `json:"address"`
 				} `json:"emailAddress"`
 			} `json:"from"`
-			To   []struct {
+			To []struct {
 				EmailAddress struct {
 					Address string `json:"address"`
 				} `json:"emailAddress"`

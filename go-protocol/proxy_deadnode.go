@@ -19,7 +19,7 @@ func (p *ProxyDialer) MarkCurrentNodeDead() string {
 	// 从切片里移除当前节点。
 	p.nodes = append(p.nodes[:idx], p.nodes[idx+1:]...)
 	if p.nodeIdx >= len(p.nodes) {
-	p.nodeIdx = 0
-}
+		p.nodeIdx = 0
+	}
 	return name
 }

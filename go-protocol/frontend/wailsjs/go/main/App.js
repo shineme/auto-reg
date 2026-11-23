@@ -14,6 +14,10 @@ export function ClearHistory(arg1) {
   return window['go']['main']['App']['ClearHistory'](arg1);
 }
 
+export function GetCFProgress() {
+  return window['go']['main']['App']['GetCFProgress']();
+}
+
 export function GetConfig() {
   return window['go']['main']['App']['GetConfig']();
 }
@@ -98,6 +102,18 @@ export function StartBatch(arg1) {
   return window['go']['main']['App']['StartBatch'](arg1);
 }
 
+export function StartCFBinding(arg1, arg2) {
+  return window['go']['main']['App']['StartCFBinding'](arg1, arg2);
+}
+
+export function StartCFFill(arg1) {
+  return window['go']['main']['App']['StartCFFill'](arg1);
+}
+
+export function StartCFRegister(arg1, arg2) {
+  return window['go']['main']['App']['StartCFRegister'](arg1, arg2);
+}
+
 export function StartCursorBinding(arg1, arg2) {
   return window['go']['main']['App']['StartCursorBinding'](arg1, arg2);
 }
@@ -108,6 +124,10 @@ export function StartSupervised(arg1) {
 
 export function StopBatch() {
   return window['go']['main']['App']['StopBatch']();
+}
+
+export function StopCFBinding() {
+  return window['go']['main']['App']['StopCFBinding']();
 }
 
 export function StopCursorBinding() {

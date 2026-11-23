@@ -12,8 +12,8 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"runtime"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,10 +27,13 @@ type TicketResult struct {
 	Cookies  map[string]string `json:"cookies"`
 	UUID     string            `json:"uuid,omitempty"`
 	DeviceID string            `json:"deviceId,omitempty"`
+	// ExitIP 是取票浏览器看到的出口 IP，用于排障对比。
+	ExitIP string `json:"exitIp,omitempty"`
 }
 
 type TicketProvider interface {
-	AcquireTicket(ctx context.Context, targetEmail string, userCode string) (*TicketResult, error)
+	// targetURL 是面板 /api/plugin-signin 返回的完整授权 URL。
+	AcquireTicket(ctx context.Context, targetEmail string, userCode string, targetURL string) (*TicketResult, error)
 }
 
 type ExternalTicketProvider struct {
@@ -38,15 +41,16 @@ type ExternalTicketProvider struct {
 	HTTP     *http.Client
 }
 
-func (e *ExternalTicketProvider) AcquireTicket(ctx context.Context, targetEmail string, userCode string) (*TicketResult, error) {
+func (e *ExternalTicketProvider) AcquireTicket(ctx context.Context, targetEmail string, userCode string, targetURL string) (*TicketResult, error) {
 	if strings.TrimSpace(e.Endpoint) == "" {
 		return nil, errors.New("外部票据接口 URL 未配置")
 	}
 	payload, _ := json.Marshal(map[string]any{
-		"action":    "send_code",
-		"email":     targetEmail,
-		"user_code": userCode,
-		"origin":    minimaxOrigin,
+		"action":     "send_code",
+		"email":      targetEmail,
+		"user_code":  userCode,
+		"target_url": targetURL,
+		"origin":     minimaxOrigin,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.Endpoint, bytes.NewReader(payload))
 	if err != nil {
@@ -86,6 +90,40 @@ type PureGoCDPTicketProvider struct {
 	ProfileRoot string
 }
 
+// chromeUserAgent 返回用于 CDP 覆盖的 UA。
+//
+// Linux 上的默认 UA 是 "Mozilla/5.0 (X11; Linux x86_64)"，
+// 真实用户几乎不会出现 X11 UA，而 reCAPTCHA / Akamai 都在盯着它。
+// 这里统一伪装成 Windows Chrome，让 UA / platform / WebGL 三者自洽。
+func chromeUserAgent(chromePath string) string {
+	if v := strings.TrimSpace(os.Getenv("MINIMAX_CHROME_UA")); v != "" {
+		return v
+	}
+	ver := "131.0.0.0"
+	if out, err := exec.Command(chromePath, "--version").Output(); err == nil {
+		fields := strings.Fields(string(out))
+		for _, f := range fields {
+			if strings.HasPrefix(f, "Google Chrome ") {
+				if v := strings.TrimPrefix(f, "Google Chrome "); v != "" {
+					ver = v
+				}
+			}
+		}
+	}
+	return fmt.Sprintf("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%s Safari/537.36", ver)
+}
+
+// timezoneID 返回给 CDP 用的时区，默认取系统设置。
+func timezoneID() string {
+	if v := strings.TrimSpace(os.Getenv("MINIMAX_TZ")); v != "" {
+		return v
+	}
+	if name, _ := time.Now().Zone(); name != "" {
+		return name
+	}
+	return "Asia/Shanghai"
+}
+
 func freeLocalPort() (int, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -95,13 +133,20 @@ func freeLocalPort() (int, error) {
 	return ln.Addr().(*net.TCPAddr).Port, nil
 }
 
-func (c *PureGoCDPTicketProvider) AcquireTicket(ctx context.Context, _ string, userCode string) (*TicketResult, error) {
+func (c *PureGoCDPTicketProvider) AcquireTicket(ctx context.Context, _ string, userCode string, targetURL string) (*TicketResult, error) {
 	if strings.TrimSpace(c.ChromePath) == "" {
 		return nil, errors.New("Chrome 路径未配置")
 	}
 	if strings.TrimSpace(c.SiteKey) == "" {
 		return nil, errors.New("MINIMAX_RECAPTCHA_SITE_KEY 未配置")
 	}
+	// 每个账号独立一个 Chrome 进程 + 全新 profile。
+	//
+	// 参考实现（scripts/minimax-fast-batch.mjs 的 startCdpBrowser）：
+	// 先 fs.rm 删掉 profile 目录再起 Chrome，
+	// 一个账号一个进程，账号之间环境完全隔离。
+	// 之前 Go 版用常驻 Chrome + browser context，
+	// 账号之间共享进程环境，反而更像自动化批量。
 	port, err := freeLocalPort()
 	if err != nil {
 		return nil, err
@@ -113,12 +158,27 @@ func (c *PureGoCDPTicketProvider) AcquireTicket(ctx context.Context, _ string, u
 	defer func() {
 		_ = os.RemoveAll(profileDir)
 	}()
-
-	prewarmURL := minimaxOrigin + "/unified-login"
-	if userCode != "" {
-		lr := "/oauth-authorize?user_code=" + url.QueryEscape(userCode)
-		prewarmURL = minimaxOrigin + "/unified-login?login_redirect=" + url.QueryEscape(lr)
+	// 取票页面必须是 unified-login（站点自己的 reCAPTCHA 渲染页），
+	// 并把 login_redirect 指到面板给的授权地址。
+	//
+	// 参考实现（scripts/minimax-fast-batch.mjs 的 prewarmUrl）：
+	//   https://account.minimax.io/unified-login?login_redirect=<URL编码的 path+query>
+	//
+	// 直接打开 /oauth-authorize 或自己拼简化 URL 都拿不到站点渲染的
+	// reCAPTCHA 组件，execute() 返回的票据上下文对不上。
+	loginRedirect := ""
+	if raw := strings.TrimSpace(targetURL); raw != "" {
+		if parsed, perr := url.Parse(raw); perr == nil && parsed.Path != "" {
+			loginRedirect = parsed.Path
+			if parsed.RawQuery != "" {
+				loginRedirect += "?" + parsed.RawQuery
+			}
+		}
 	}
+	if loginRedirect == "" {
+		loginRedirect = "/oauth-authorize?user_code=" + url.QueryEscape(userCode)
+	}
+	prewarmURL := minimaxOrigin + "/unified-login?login_redirect=" + url.QueryEscape(loginRedirect)
 
 	args := []string{
 		"--remote-debugging-port=" + strconv.Itoa(port),
@@ -134,19 +194,71 @@ func (c *PureGoCDPTicketProvider) AcquireTicket(ctx context.Context, _ string, u
 		"--disable-domain-reliability",
 		"--no-pings",
 		"--window-position=-32000,-32000",
-		"--window-size=3440,1440",
+		"--window-size=1920,1080",
 	}
 	if runtime.GOOS != "windows" {
 		// Linux 下 root 运行 Chrome 必须关闭沙箱
 		args = append(args, "--no-sandbox")
+		// 无显卡的服务器（VPS + Xvfb）上 Chrome 默认拿不到 WebGL：
+		// getContext('webgl') 返回 null（实测 renderer=NONE）。
+		// reCAPTCHA Enterprise 强依赖 WebGL，WebGL 缺失直接判非真人，
+		// 表现就是发码时 1200063（Verification failed）。
+		//
+		// MINIMAX_CHROME_GL 可选：
+		//   vulkan   —— mesa lavapipe（软件 Vulkan），renderer 显示为
+		//               "ANGLE (Mesa, Vulkan ...)"，比 SwiftShader 少一层 bot 特征
+		//   llvmpipe —— mesa llvmpipe（OpenGL）
+		//   swiftshader —— Chrome 自带软件渲染（默认）
+		//   off      —— 完全关掉（只有确认有真 GPU 时才用）
+		switch strings.ToLower(strings.TrimSpace(os.Getenv("MINIMAX_CHROME_GL"))) {
+		case "off":
+			// 明确关掉。
+		case "llvmpipe":
+			args = append(args, "--enable-unsafe-swiftshader",
+				"--use-gl=angle", "--use-angle=gl-llvmpipe")
+		case "vulkan":
+			args = append(args, "--enable-unsafe-swiftshader",
+				"--use-gl=angle", "--use-angle=vulkan",
+				"--ignore-gpu-blocklist", "--disable-gpu-sandbox")
+		case "angle":
+			args = append(args, "--enable-unsafe-swiftshader", "--use-gl=angle")
+		default:
+			args = append(args, "--enable-unsafe-swiftshader")
+		}
 	}
 	if strings.TrimSpace(c.ProxyBridge) != "" {
 		args = append(args, "--proxy-server="+c.ProxyBridge)
 	}
-	args = append(args, prewarmURL)
+	args = append(args, "about:blank")
+
+	// 上一次没退干净的 Chrome 可能还占着这个 profile 目录，
+	// 新开的会直接转发到旧实例然后自己退出（CDP 浏览器未就绪）。
+	killChromeUsingProfile(profileDir)
 
 	cmd := exec.CommandContext(ctx, c.ChromePath, args...)
 	cmd.SysProcAttr = chromeSysProcAttr()
+	// MINIMAX_CHROME_GL=vulkan 时要告诉 Chrome 去加载 mesa 的 lavapipe ICD，
+	// 否则它找不到软件 Vulkan 驱动，WebGL 依旧是空的（renderer=NONE）。
+	// 环境变量必须注入到 Chrome 子进程，shell 里 export 是不够的。
+	if runtime.GOOS != "windows" {
+		if strings.EqualFold(strings.TrimSpace(os.Getenv("MINIMAX_CHROME_GL")), "vulkan") {
+			icd := strings.TrimSpace(os.Getenv("VK_ICD_FILENAMES"))
+			if icd == "" {
+				for _, cand := range []string{
+					"/usr/share/vulkan/icd.d/lvp_icd.json",
+					"/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+				} {
+					if _, serr := os.Stat(cand); serr == nil {
+						icd = cand
+						break
+					}
+				}
+			}
+			if icd != "" {
+				cmd.Env = append(os.Environ(), "VK_ICD_FILENAMES="+icd)
+			}
+		}
+	}
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("启动 Chrome 失败: %w", err)
 	}
@@ -168,29 +280,29 @@ func (c *PureGoCDPTicketProvider) AcquireTicket(ctx context.Context, _ string, u
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-	resp, err := directHTTP.Get(fmt.Sprintf("http://127.0.0.1:%d/json/list", port))
-	if err == nil {
-		raw, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		var targets []struct {
-			Type                 string `json:"type"`
-			URL                  string `json:"url"`
-			ID                   string `json:"id"`
-			WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
-		}
-		if json.Unmarshal(raw, &targets) == nil {
-			for _, t := range targets {
-				if t.Type == "page" && strings.Contains(t.URL, "account.minimax.io") && t.WebSocketDebuggerURL != "" {
-					browserWS = t.WebSocketDebuggerURL
-					targetID = t.ID
-					break
+		resp, err := directHTTP.Get(fmt.Sprintf("http://127.0.0.1:%d/json/list", port))
+		if err == nil {
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			var targets []struct {
+				Type                 string `json:"type"`
+				URL                  string `json:"url"`
+				ID                   string `json:"id"`
+				WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+			}
+			if json.Unmarshal(raw, &targets) == nil {
+				for _, t := range targets {
+					if t.Type == "page" && t.WebSocketDebuggerURL != "" {
+						browserWS = t.WebSocketDebuggerURL
+						targetID = t.ID
+						break
+					}
 				}
 			}
+			if browserWS != "" && targetID != "" {
+				break
+			}
 		}
-		if browserWS != "" && targetID != "" {
-			break
-		}
-	}
 		time.Sleep(400 * time.Millisecond)
 	}
 	if browserWS == "" {
@@ -223,6 +335,25 @@ func (c *PureGoCDPTicketProvider) AcquireTicket(ctx context.Context, _ string, u
 		{"Runtime.enable", nil},
 		{"Network.enable", nil},
 		{"Network.setCacheDisabled", map[string]any{"cacheDisabled": true}},
+		// 参考实现显式覆盖了视口尺寸。
+		// reCAPTCHA 会把视口尺寸算进环境指纹，
+		// 不覆盖的话默认窗口尺寸本身就是可疑特征。
+		{"Emulation.setDeviceMetricsOverride", map[string]any{
+			"width": 1920, "height": 1080, "deviceScaleFactor": 1, "mobile": false,
+		}},
+		// Linux 上的默认 UA 是 "Mozilla/5.0 (X11; Linux x86_64)"，
+		// 真实用户几乎不会出现 X11 UA，而 reCAPTCHA / Akamai 都在盯着它。
+		// 改成 Windows Chrome 的 UA，让指纹自洽。
+		{"Emulation.setUserAgentOverride", map[string]any{
+			"userAgent":      chromeUserAgent(c.ChromePath),
+			"acceptLanguage": "en-US,en;q=0.9",
+			"platform":       "Win32",
+		}},
+		// 时区要和配置里的 timezoneId 对齐，
+		// 否则「时区是美西、面板配置是 Asia/Shanghai」这种矛盾本身就是异常信号。
+		{"Emulation.setTimezoneOverride", map[string]any{
+			"timezoneId": timezoneID(),
+		}},
 	} {
 		if _, err := cdp.call(ctx, command.method, command.params, sessionID); err != nil {
 			return nil, fmt.Errorf("启用 %s 失败: %w", command.method, err)
@@ -252,7 +383,7 @@ func (c *PureGoCDPTicketProvider) AcquireTicket(ctx context.Context, _ string, u
 			return nil, ctx.Err()
 		}
 		val, err := cdp.call(ctx, "Runtime.evaluate", map[string]any{
-			"expression": `({href: location.href, ready: document.readyState, grecaptcha: Boolean(window.grecaptcha && window.grecaptcha.enterprise)})`,
+			"expression":    `({href: location.href, ready: document.readyState, grecaptcha: Boolean(window.grecaptcha && window.grecaptcha.enterprise)})`,
 			"returnByValue": true,
 			"awaitPromise":  false,
 			"userGesture":   true,
@@ -276,7 +407,7 @@ func (c *PureGoCDPTicketProvider) AcquireTicket(ctx context.Context, _ string, u
 			rs, _ := m["ready"].(string)
 			if !gr && !injected && rs != "" && rs != "loading" {
 				if _, ierr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
-					"expression":   injectExpr,
+					"expression":    injectExpr,
 					"returnByValue": true,
 				}, sessionID); ierr == nil {
 					injected = true
@@ -300,7 +431,10 @@ func (c *PureGoCDPTicketProvider) AcquireTicket(ctx context.Context, _ string, u
 	}
 
 	jsExec := fmt.Sprintf(`(async () => {
-		await new Promise((resolve) => window.grecaptcha.enterprise.ready(resolve));
+		await Promise.race([
+			new Promise((resolve) => window.grecaptcha.enterprise.ready(resolve)),
+			new Promise((resolve) => setTimeout(resolve, 30000))
+		]);
 		const token = await window.grecaptcha.enterprise.execute(%q, { action: "send_code" });
 		return {
 			ticket: token || "",
@@ -308,7 +442,10 @@ func (c *PureGoCDPTicketProvider) AcquireTicket(ctx context.Context, _ string, u
 			deviceId: localStorage.getItem("mmx_account_USER_HARD_WARE_INFO") || ""
 		};
 	})()`, c.SiteKey)
-	execResp, execErr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
+	// execute 可能要跑很久（挑战重试 / 网络慢），给它单独的更长超时。
+	execCtx, execCancel := context.WithTimeout(ctx, 150*time.Second)
+	defer execCancel()
+	execResp, execErr := cdp.call(execCtx, "Runtime.evaluate", map[string]any{
 		"expression":    jsExec,
 		"returnByValue": true,
 		"awaitPromise":  true,
@@ -368,11 +505,29 @@ func (c *PureGoCDPTicketProvider) AcquireTicket(ctx context.Context, _ string, u
 
 	uuid, _ := execMap["uuid"].(string)
 	deviceID, _ := execMap["deviceId"].(string)
+	// 取一下浏览器侧的出口 IP，用来和发码请求的出口 IP 对比。
+	exitIP := ""
+	if ipResp, ierr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
+		"expression": `(async () => {
+			try {
+				const r = await fetch('https://api.ipify.org?format=json', {cache: 'no-store'});
+				const j = await r.json();
+				return j.ip || '';
+			} catch (e) { return ''; }
+		})()`,
+		"returnByValue": true,
+		"awaitPromise":  true,
+	}, sessionID); ierr == nil {
+		if v := extractCDPValue(ipResp); v != nil {
+			exitIP = strings.TrimSpace(fmt.Sprint(v))
+		}
+	}
 	return &TicketResult{
 		Ticket:   ticket,
 		Cookies:  cookies,
 		UUID:     uuid,
 		DeviceID: deviceID,
+		ExitIP:   exitIP,
 	}, nil
 }
 
@@ -406,8 +561,17 @@ func (s *cdpSession) call(ctx context.Context, method string, params any, sessio
 		_ = s.conn.SetWriteDeadline(dl)
 		_ = s.conn.SetReadDeadline(dl)
 	} else {
-		_ = s.conn.SetWriteDeadline(time.Now().Add(45 * time.Second))
-		_ = s.conn.SetReadDeadline(time.Now().Add(45 * time.Second))
+		// reCAPTCHA Enterprise 的 execute 在网络慢 / 挑战重试时
+		// 可能跑到 60 秒以上（参考实现用 90 秒）。
+		// 45 秒会直接判超时，然后整轮取票失败。
+		timeout := 90 * time.Second
+		if v := strings.TrimSpace(os.Getenv("MINIMAX_CDP_TIMEOUT_MS")); v != "" {
+			if ms, err := strconv.Atoi(v); err == nil && ms >= 5000 && ms <= 300000 {
+				timeout = time.Duration(ms) * time.Millisecond
+			}
+		}
+		_ = s.conn.SetWriteDeadline(time.Now().Add(timeout))
+		_ = s.conn.SetReadDeadline(time.Now().Add(timeout))
 	}
 	if err := s.conn.WriteJSON(req); err != nil {
 		return nil, err

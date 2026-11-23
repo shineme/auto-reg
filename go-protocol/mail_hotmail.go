@@ -49,8 +49,9 @@ type PlatformState struct {
 
 // 平台 ID 常量。
 const (
-	PlatformMiniMax = "minimax"
-	PlatformCursor  = "cursor"
+	PlatformMiniMax    = "minimax"
+	PlatformCursor     = "cursor"
+	PlatformCloudflare = "cloudflare"
 )
 
 // PlatformStatus 取账号在指定平台上的状态，没有记录时按整体 Status 兜底。
@@ -547,7 +548,7 @@ func (p *HotmailPool) StatsByPlatform() map[string]HotmailPoolStats {
 		seen := map[string]bool{}
 		if a.Platforms != nil {
 			for k := range a.Platforms {
-	seen[k] = true
+				seen[k] = true
 			}
 		}
 		if len(seen) == 0 {
@@ -668,7 +669,7 @@ func RefreshHotmailToken(ctx context.Context, client *http.Client, acc *HotmailA
 		}
 		lastErr = err
 		msg := strings.ToLower(err.Error())
-		if !strings.Contains(msg, "timeout") && !strings.Contains(msg, "tls") && !strings.Contains(msg, "eof") && !strings.Contains(msg, "reset") {
+		if !isRecoverableMailNetworkError(msg) {
 			return "", err
 		}
 		select {
@@ -678,6 +679,48 @@ func RefreshHotmailToken(ctx context.Context, client *http.Client, acc *HotmailA
 		}
 	}
 	return "", lastErr
+}
+
+// isRecoverableMailNetworkError 判断取信/换令牌失败是否属于「网络抖动，换一次就好」。
+//
+// 关键一条是 "server gave HTTP response to HTTPS client"：
+// 住宅代理（cliproxy 等）转发到 login.microsoftonline.com 时，
+// 实测约 25% 的请求会返回明文 HTTP 而不是隧道，
+// Go 的 TLS 客户端就会抛这个错。遇到它必须重试，
+// 而且最好换一个新的代理会话再试。
+func isRecoverableMailNetworkError(msg string) bool {
+	marks := []string{
+		"timeout", "tls", "eof", "reset",
+		"server gave http response to https client",
+		"connection refused", "broken pipe", "unexpected eof",
+		"i/o timeout", "connection reset by peer", "no such host",
+	}
+	for _, m := range marks {
+		if strings.Contains(msg, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// NewHotmailHTTPClient 造一个用于取信的 HTTP 客户端。
+//
+// 微软登录 / Graph 这两个接口既不涉风控也不需要换 IP，
+// 但经住宅代理转发时会有相当比例的请求返回明文 HTTP，
+// TLS 客户端直接报 "server gave HTTP response to HTTPS client"。
+// 所以这里统一走直连 client，绝不经过代理。
+func NewHotmailHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			TLSHandshakeTimeout:   25 * time.Second,
+			ResponseHeaderTimeout: 25 * time.Second,
+			DisableKeepAlives:     true,
+		},
+	}
 }
 
 func refreshHotmailTokenOnce(ctx context.Context, client *http.Client, acc *HotmailAccount) (string, error) {
@@ -763,7 +806,7 @@ func PollHotmailCodeFor(ctx context.Context, client *http.Client, acc *HotmailAc
 								Address string `json:"address"`
 							} `json:"emailAddress"`
 						} `json:"from"`
-						Body        struct {
+						Body struct {
 							Content string `json:"content"`
 						} `json:"body"`
 					} `json:"value"`
@@ -797,6 +840,71 @@ func PollHotmailCodeFor(ctx context.Context, client *http.Client, acc *HotmailAc
 		}
 	}
 	return "", fmt.Errorf("Hotmail Graph 轮询超时，未收到 %s 的验证码", acc.Email)
+}
+
+// pollHotmailJunkCode 在 JunkEmail 文件夹里找验证码（只兜底一次，30 秒）。
+func pollHotmailJunkCode(ctx context.Context, client *http.Client, acc *HotmailAccount, notBefore time.Time, kind string) string {
+	if os.Getenv("MINIMAX_HOTMAIL_JUNK") == "0" {
+		return ""
+	}
+	accessToken, err := RefreshHotmailToken(ctx, client, acc)
+	if err != nil {
+		return ""
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return ""
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+			hotmailGraphAPI+"/me/mailFolders/JunkEmail/messages?$top=10&$select=subject,receivedDateTime,from,body&$orderby=receivedDateTime%20desc", nil)
+		if err == nil {
+			req.Header.Set("Authorization", "Bearer "+accessToken)
+			resp, err := client.Do(req)
+			if err == nil {
+				raw, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode == 200 {
+					var list struct {
+						Value []struct {
+							Subject          string `json:"subject"`
+							ReceivedDateTime string `json:"receivedDateTime"`
+							From             struct {
+								EmailAddress struct {
+									Address string `json:"address"`
+								} `json:"emailAddress"`
+							} `json:"from"`
+							Body struct {
+								Content string `json:"content"`
+							} `json:"body"`
+						} `json:"value"`
+					}
+					if json.Unmarshal(raw, &list) == nil {
+						for _, msg := range list.Value {
+							sender := strings.ToLower(msg.From.EmailAddress.Address)
+							subject := strings.ToLower(msg.Subject)
+							if !mailKindMatches(kind, sender, subject) {
+								continue
+							}
+							combined := msg.Subject + " " + msg.Body.Content
+							if codes := extractVerificationCodes(combined); len(codes) > 0 {
+								return codes[0]
+							}
+						}
+					}
+				} else if resp.StatusCode == 404 {
+					// 该文件夹结构是 messages/JunkEmail（子路径），这里 404 说明已尽力
+					return ""
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ""
+		case <-time.After(10 * time.Second):
+		}
+	}
+	return ""
 }
 
 type PreflightProgress struct {
@@ -896,6 +1004,12 @@ func mailKindMatches(kind, sender, subject string) bool {
 		return strings.Contains(sender, "cursor") || strings.Contains(subject, "cursor") || strings.Contains(subject, "登录 cursor")
 	case "cursor-confirm":
 		return strings.Contains(subject, "confirm") || strings.Contains(subject, "确认")
+	case "cloudflare":
+		// 必须认 Cloudflare 本身。早期版本还放行 “verification code” /
+		// “verification” 这类通用词，结果同一个邮箱同时跑 MiniMax 和 CF 时，
+		// 会把 MiniMax 的 6 位验证码当成 CF 的填进去。
+		// 现在只认发件人或标题里有 cloudflare 的邮件。
+		return strings.Contains(sender, "cloudflare") || strings.Contains(subject, "cloudflare")
 	default:
 		return sender == "" || strings.Contains(sender, "minimax") || strings.Contains(sender, "hailuo")
 	}
@@ -906,6 +1020,12 @@ var linkPattern = regexp.MustCompile(`https?://[^\s"'<>)\\]+`)
 
 // PollHotmailLink 轮询邮箱，取回最新一封目标邮件里的链接（Cursor 的确认信用）。
 func PollHotmailLink(ctx context.Context, client *http.Client, acc *HotmailAccount, notBefore time.Time, timeout time.Duration, kind string) (string, error) {
+	return PollHotmailLinkMatch(ctx, client, acc, notBefore, timeout, kind, nil)
+}
+
+// PollHotmailLinkMatch 轮询邮箱取目标邮件里的链接。
+// must 非空时，只返回 URL 里包含其中任一子串的链接（按 must 顺序优先匹配）。
+func PollHotmailLinkMatch(ctx context.Context, client *http.Client, acc *HotmailAccount, notBefore time.Time, timeout time.Duration, kind string, must []string) (string, error) {
 	accessToken, err := RefreshHotmailToken(ctx, client, acc)
 	if err != nil {
 		return "", err
@@ -969,6 +1089,13 @@ func PollHotmailLink(ctx context.Context, client *http.Client, acc *HotmailAccou
 						for _, link := range cands {
 							if strings.Contains(strings.ToLower(link), "confirm-action") {
 								return link, nil
+							}
+						}
+						for _, want := range must {
+							for _, link := range cands {
+								if strings.Contains(strings.ToLower(link), strings.ToLower(want)) {
+									return link, nil
+								}
 							}
 						}
 						for _, link := range cands {

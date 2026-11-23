@@ -1,6 +1,7 @@
 //go:build !web && !cli
 
 package main
+
 import (
 	"embed"
 	"flag"
@@ -30,6 +31,11 @@ func main() {
 	cursorPanel := flag.String("cursor-panel", "", "panel base url for cursor test")
 	cursorKey := flag.String("cursor-key", "", "panel key for cursor test")
 	cursorEmail := flag.String("cursor-email", "", "use a specific hotmail account for the cursor test")
+	testCF := flag.Bool("test-cf", false, "run one Cloudflare registration test (hotmail pool + R2)")
+	cfBatch := flag.Bool("cf-batch", false, "run Cloudflare registration in batch from the hotmail pool")
+	cfCount := flag.Int("cf-count", 1, "how many Cloudflare accounts to register")
+	cfProxy := flag.String("cf-proxy", "", "proxy used by the CF browser (empty = use config proxy)")
+	cfR2 := flag.Bool("cf-r2", true, "enable R2 + bucket + S3 token after signup")
 	flag.Parse()
 	if *testOne {
 		runCLITestOne()
@@ -51,6 +57,17 @@ func main() {
 		runCLIMailScanFull(*mailScanWorkers, *mailScanLimit)
 		return
 	}
+	if *cfProxy != "" {
+		cfBrowserProxyOverride = *cfProxy
+	}
+	if *testCF {
+		runCLITestCF(*cfR2)
+		return
+	}
+	if *cfBatch {
+		runCLICFBatch(*cfCount, *cfR2)
+		return
+	}
 	if *testCursor {
 		runCLITestCursor(*cursorPanel, *cursorKey, *cursorEmail)
 		return
@@ -65,9 +82,9 @@ func main() {
 	}
 	app := NewApp()
 	err := wails.Run(&options.App{
-		Title:  "MiniMax 纯 Go 协议注册器",
-		Width:  1440,
-		Height: 900,
+		Title:     "MiniMax 纯 Go 协议注册器",
+		Width:     1440,
+		Height:    900,
 		MinWidth:  1180,
 		MinHeight: 720,
 		AssetServer: &assetserver.Options{

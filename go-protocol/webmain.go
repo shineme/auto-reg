@@ -71,7 +71,10 @@ func buildBridge(token string) string {
 	StartCursorBinding: function (c, n) { return api("StartCursorBinding", [c, n || 0]); },
 	StopCursorBinding: function () { return api("StopCursorBinding"); },
 	GetCursorProgress: function () { return api("GetCursorProgress"); },
-	GetPlatformStatus: function (c) { return api("GetPlatformStatus", [c]); },
+	GetPlatformStatus: function (c) { return api("GetPlatformStatus", [c]); },	StartCFBinding: function (c, n) { return api("StartCFBinding", [c, n || 0]); },
+	StopCFBinding: function () { return api("StopCFBinding"); },
+	GetCFProgress: function () { return api("GetCFProgress"); },
+
     ClearHistory: function (c) { return api("ClearHistory", [c]); },
     StartSupervised: function (c) { return api("StartSupervised", [c]); },
     StopSupervised: function () { return api("StopSupervised"); }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,12 +70,64 @@ var cursorBrowserProxy = ""
 func resolveCursorBrowserProxy(cfg Config) string {
 	if cursorDirectProxy {
 		// 显式要求直连。
-	return ""
+		return ""
 	}
 	if cursorBrowserProxy != "" {
-	return cursorBrowserProxy
+		return cursorBrowserProxy
+	}
+	// Cursor 单独配了住宅代理就用它。
+	//
+	// Cursor 对数据中心 IP 极其敏感，而且 Turnstile 要求整个挑战流程
+	// 固定同一个出口 IP。用通用代理（cliproxy / 节点池）会把出口 IP
+	// 换成机房 IP，一换就被判成代理滥用。
+	if strings.TrimSpace(cfg.CursorProxy) != "" {
+		return cfg.CursorProxy
 	}
 	return cfg.ProxyURL
+}
+
+// cursorEgress 是一次 Cursor 尝试使用的出口。
+type cursorEgress struct {
+	label      string
+	proxyURL   string
+	bridgeAddr string
+	// needBridge 表示这条出口还没起代理桥，需要在这里新建。
+	needBridge bool
+}
+
+// buildCursorEgressPlan 排出「直连 -> 代理」两段出口计划。
+//
+// 实测结论：Cloudflare 对 Cursor 的判定与出口 IP 强相关。
+// 本机真实 IP 连续失败、换住宅代理成功；代理 IP 挂掉时真实 IP 也能兜底。
+// 两种出口各试一遍，成功率才稳。
+func buildCursorEgressPlan(cfg Config, currentBridge string) []cursorEgress {
+	plan := []cursorEgress{}
+	if currentBridge == "" {
+		// 当前就是直连。
+		plan = append(plan, cursorEgress{label: "直连（本机真实 IP）", proxyURL: "", bridgeAddr: ""})
+	} else {
+		plan = append(plan, cursorEgress{
+			label:      fmt.Sprintf("代理 %s", cfg.CursorProxy),
+			proxyURL:   cfg.CursorProxy,
+			bridgeAddr: currentBridge,
+		})
+	}
+	// 备用出口：直连 <-> 代理 互换。
+	proxy := strings.TrimSpace(cfg.CursorProxy)
+	if proxy == "" {
+		proxy = strings.TrimSpace(cfg.ProxyURL)
+	}
+	if currentBridge == "" && proxy != "" {
+		plan = append(plan, cursorEgress{
+			label:      "代理 " + proxy,
+			proxyURL:   proxy,
+			bridgeAddr: "",
+			needBridge: true,
+		})
+	} else if currentBridge != "" {
+		plan = append(plan, cursorEgress{label: "直连（本机真实 IP）", proxyURL: "", bridgeAddr: ""})
+	}
+	return plan
 }
 
 func runCLITestCursor(panelBase, panelKey, email string) {
@@ -103,6 +154,8 @@ func runCLITestCursor(panelBase, panelKey, email string) {
 			fmt.Printf("[cursor] 代理配置错误: %v\n", err)
 			return
 		}
+		d.SetOptionsEx(splitRegions(cfg.ProxyRegionRotate), cfg.ProxySessTime,
+			parseProxyStyle(cfg.ProxyStyle), cfg.ProxyState, cfg.StickyEnabled(), cfg.ProxyRotateSession)
 		dialer = d
 	}
 	bridgeAddr := ""
@@ -112,6 +165,11 @@ func runCLITestCursor(panelBase, panelKey, email string) {
 			fmt.Printf("[cursor] 浏览器代理配置错误: %v\n", berr)
 			return
 		}
+		// 和 GUI 路径保持一致：规范化会话参数 + 生成 sticky 会话。
+		// 不做这步，代理商会按「每连接换一个 IP」处理，
+		// 而 Turnstile 要求整个挑战流程固定同一个出口 IP。
+		bd.SetOptionsEx(splitRegions(cfg.ProxyRegionRotate), cfg.ProxySessTime,
+			parseProxyStyle(cfg.ProxyStyle), cfg.ProxyState, cfg.StickyEnabled(), cfg.ProxyRotateSession)
 		if bd.Enabled() {
 			bridge, addr, err := StartLocalHTTPBridgeWithDialer(bd)
 			if err != nil {
@@ -172,39 +230,73 @@ func runCLITestCursor(panelBase, panelKey, email string) {
 		return
 	}
 
-	mailClient := &http.Client{Timeout: 30 * time.Second}
+	mailClient := NewHotmailHTTPClient(30 * time.Second)
 	fetchCode := func(ctx context.Context, notBefore time.Time) (string, error) {
 		return PollHotmailCodeFor(ctx, mailClient, acc, notBefore, 3*time.Minute, "cursor")
 	}
 	fetchLink := func(ctx context.Context, notBefore time.Time) (string, error) {
 		return PollHotmailLink(ctx, mailClient, acc, notBefore, 3*time.Minute, "cursor-confirm")
 	}
-	flow := &CursorFlow{
-		Panel:      panel,
-		ChromePath: cfg.ChromePath,
-		ProxyBidge: bridgeAddr,
-		ProfileDir: filepath.Join(cursorTestDir(cfg), "chrome-profiles"),
-		FetchLink:  fetchLink,
-	}
 	var res *CursorResult
-	attempts := 3
-	for attempt := 1; attempt <= attempts; attempt++ {
-		if attempt > 1 {
-			fmt.Printf("[cursor] 第 %d 次尝试：换出口 IP 重试\n", attempt)
-			if dialer != nil {
-				dialer.RotateSession()
+	// 出口策略：先走直连（本机真实 IP），失败再切住宅代理重试。
+	//
+	// 实测：Cloudflare 对 Cursor 的判定跟出口 IP 强相关。本机真实 IP
+	// 连续 3 次都卡在「无法切换到邮箱验证码登录」（Turnstile 直接判非真人），
+	// 换成住宅代理后第 3 次点击就进了验证码页并成功授权。
+	// 反过来也成立：代理 IP 失效时用真实 IP 兜底。两种出口都试一遍，
+	// 成功率才稳。
+	egresses := buildCursorEgressPlan(cfg, bridgeAddr)
+	for _, eg := range egresses {
+		if eg.needBridge {
+			// 换出口时需要另起一个代理桥（直连 <-> 代理）。
+			bd, berr := NewProxyDialer(eg.proxyURL)
+			if berr != nil {
+				fmt.Printf("[cursor] 备用出口代理配置错误: %v\n", berr)
+				continue
 			}
-			time.Sleep(5 * time.Second)
+			bd.SetOptionsEx(splitRegions(cfg.ProxyRegionRotate), cfg.ProxySessTime,
+				parseProxyStyle(cfg.ProxyStyle), cfg.ProxyState, cfg.StickyEnabled(), cfg.ProxyRotateSession)
+			if bd.Enabled() {
+				bridge, addr, berr2 := StartLocalHTTPBridgeWithDialer(bd)
+				if berr2 != nil {
+					fmt.Printf("[cursor] 备用出口代理桥启动失败: %v\n", berr2)
+					continue
+				}
+				defer bridge.Close()
+				eg.bridgeAddr = addr
+			}
 		}
-		var aerr error
-		res, aerr = flow.Execute(ctx, acc.Email, fetchCode, func(step string) {
-			fmt.Printf("[cursor] %s\n", step)
-		})
-		err = aerr
+		fmt.Printf("[cursor] 出口: %s\n", eg.label)
+		flow := &CursorFlow{
+			Panel:      panel,
+			ChromePath: cfg.ChromePath,
+			ProxyBidge: eg.bridgeAddr,
+			ProfileDir: filepath.Join(cursorTestDir(cfg), "chrome-profiles"),
+			FetchLink:  fetchLink,
+		}
+		attempts := 3
+		for attempt := 1; attempt <= attempts; attempt++ {
+			if attempt > 1 {
+				fmt.Printf("[cursor] 第 %d 次尝试：换出口 IP 重试\n", attempt)
+				if dialer != nil {
+					dialer.RotateSession()
+				}
+				time.Sleep(5 * time.Second)
+			}
+			var aerr error
+			res, aerr = flow.Execute(ctx, acc.Email, fetchCode, func(step string) {
+				fmt.Printf("[cursor] %s\n", step)
+			})
+			err = aerr
+			if err == nil {
+				break
+			}
+			fmt.Printf("[cursor] 第 %d 次尝试失败: %v\n", attempt, err)
+		}
 		if err == nil {
 			break
 		}
-		fmt.Printf("[cursor] 第 %d 次尝试失败: %v\n", attempt, err)
+		fmt.Printf("[cursor] 出口 %s 全部失败，换下一个出口\n", eg.label)
 	}
 	out := cursorAccountResult{Email: acc.Email, CreatedAt: time.Now(), Provider: cursorProviderID}
 	if err != nil {
@@ -282,7 +374,7 @@ func runCLICursorBatch(panelBase, panelKey string, count int) {
 		fmt.Printf("[cursor] 面板登录失败: %v\n", err)
 		return
 	}
-	mailClient := &http.Client{Timeout: 30 * time.Second}
+	mailClient := NewHotmailHTTPClient(30 * time.Second)
 	ok, fail := 0, 0
 	for ok < count {
 		acc, idx, cerr := store.ClaimFor(PlatformCursor)

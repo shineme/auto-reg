@@ -7,7 +7,9 @@
 
   const FIELDS = [
     "panelBase", "panelKey", "panel2Base", "panel2Key", "mailMode", "count", "workers",
-    "platformMode", "cursorCount", "cursorWorkers",
+    "platformMode", "cursorCount", "cursorWorkers", "cfCount",
+    "cfBindCard", "cfCardNumber", "cfCardExpiry", "cfCardCvc", "cfCardName",
+    "cfCardAddress1", "cfCardCity", "cfCardState", "cfCardZip",
     "captchaDirect", "mailViaProxy", "signinAfterRegister", "timezoneId",
     "mailDomain", "mailPrefix", "imapHost", "imapPort", "imapUser", "imapPassword",
     "hotmailRaw", "hotmailPool", "hotmailPreflightWorkers",
@@ -828,7 +830,10 @@
         await app().SaveConfig(cfg);
         await app().StartCursorBinding(cfg, cfg.cursorCount || cfg.count || 1);
         toast("Cursor 绑定已启动，目标 " + (cfg.cursorCount || cfg.count || 1) + " 个", "ok");
-      } else if (id === "cursor-stop") {
+      } else if (id === "cf-bind") { await app().SaveConfig(cfg); await app().StartCFBinding(cfg, cfg.cfCount || 1); toast("CF + R2 批量已启动，目标 "+(cfg.cfCount||1)+" 个", "ok"); }
+      else if (id === "cf-register") { await app().SaveConfig(cfg); await app().StartCFRegister(cfg, cfg.cfCount || 1); toast("CF 只注册已启动，目标 "+(cfg.cfCount||1)+" 个（不绑卡、不付费）", "ok"); }
+      else if (id === "cf-fill") { await app().SaveConfig(cfg); await app().StartCFFill(cfg); toast("开始给已注册的账号补 R2", "ok"); }
+      else if (id === "cf-stop") { await app().StopCFBinding(); toast("已发出停止信号"); } else if (id === "cursor-stop") {
         await app().StopCursorBinding();
         toast("已发送停止信号");
       } else if (id === "import-pool") {

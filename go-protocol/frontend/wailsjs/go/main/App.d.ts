@@ -8,6 +8,8 @@ export function CheckinAll(arg1:main.Config):Promise<string>;
 
 export function ClearHistory(arg1:main.Config):Promise<void>;
 
+export function GetCFProgress():Promise<main.CFProgress>;
+
 export function GetConfig():Promise<main.Config>;
 
 export function GetCursorProgress():Promise<main.CursorProgress>;
@@ -50,11 +52,19 @@ export function SearchMailboxes(arg1:main.Config,arg2:string,arg3:number):Promis
 
 export function StartBatch(arg1:main.Config):Promise<void>;
 
+export function StartCFBinding(arg1:main.Config,arg2:number):Promise<void>;
+
+export function StartCFFill(arg1:main.Config):Promise<void>;
+
+export function StartCFRegister(arg1:main.Config,arg2:number):Promise<void>;
+
 export function StartCursorBinding(arg1:main.Config,arg2:number):Promise<void>;
 
 export function StartSupervised(arg1:main.Config):Promise<void>;
 
 export function StopBatch():Promise<void>;
+
+export function StopCFBinding():Promise<void>;
 
 export function StopCursorBinding():Promise<void>;
 

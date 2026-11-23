@@ -59,6 +59,8 @@ type PlatformStatus struct {
 	MiniMaxRunning bool           `json:"miniMaxRunning"`
 	Supervised     bool           `json:"supervised"`
 	CursorRunning  bool           `json:"cursorRunning"`
+	CFTask         bool           `json:"cfTask"`
+	CFProgress     CFProgress     `json:"cfProgress"`
 	CursorProgress CursorProgress `json:"cursorProgress"`
 }
 
@@ -74,10 +76,12 @@ func (a *App) GetPlatformStatus(cfg Config) PlatformStatus {
 		ModeLabel:      cfg.PlatformModeLabel(),
 		MiniMax:        cfg.RunMiniMax(),
 		Cursor:         cfg.RunCursor(),
+		CFTask:         cfg.RunCloudflare(),
 		MiniMaxRunning: a.runner.IsRunning(),
 		Supervised:     sup,
 		CursorRunning:  cp.Running,
 		CursorProgress: cp,
+		CFProgress:     a.GetCFProgress(),
 	}
 }
 
@@ -179,7 +183,11 @@ func (a *App) runCursorBinding(ctx context.Context, cfg Config, count int) {
 		if berr == nil {
 			bd.SetOptionsEx(splitRegions(cfg.ProxyRegionRotate), cfg.ProxySessTime,
 				parseProxyStyle(cfg.ProxyStyle), cfg.ProxyState, cfg.StickyEnabled(), cfg.ProxyRotateSession)
-			if len(poolSpecs) > 0 {
+			// 只有在「没有单独配 Cursor 住宅代理」时才让浏览器用节点池。
+			// 节点池里是大量机房 IP，cursor.com 对这类 IP 直接返回
+			// “Access blocked, please contact support.”，或者把人机验证判死。
+			// 专门配了 CursorProxy（住宅代理）就必须让浏览器走它。
+			if len(poolSpecs) > 0 && strings.TrimSpace(cfg.CursorProxy) == "" {
 				bd.SetPoolNodes(poolSpecs, 0)
 			}
 		}
@@ -230,7 +238,7 @@ func (a *App) runCursorBinding(ctx context.Context, cfg Config, count int) {
 		a.emitBatchLog("error", "[cursor] 没有可用面板")
 		return
 	}
-	mailClient := &http.Client{Timeout: 30 * time.Second}
+	mailClient := NewHotmailHTTPClient(30 * time.Second)
 	if n := store.ReleaseReserved(PlatformCursor); n > 0 {
 		a.emitBatchLog("info", fmt.Sprintf("[cursor] 已释放 %d 个上次残留的占用邮箱", n))
 	}
@@ -248,8 +256,48 @@ func (a *App) runCursorBinding(ctx context.Context, cfg Config, count int) {
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
-			runCursorWorker(ctx, a, cfg, store, panels[worker%len(panels)], dialer, browserDialer,
-				poolSpecs, bridgeAddr, mailClient, &okCount, &failCount, count)
+			// 每个 worker 一套独立的代理出口。
+			//
+			// 之前所有 worker 共用一个 ProxyDialer 和一个代理桥，
+			// 于是 worker A 换会话时，worker B 正在进行的 Turnstile 挑战
+			// 出口 IP 也会跟着变 —— Cloudflare 直接判成代理滥用，
+			// 回 “Unable to verify the user is human”。
+			wDialer := dialer
+			wBrowserDialer := browserDialer
+			wBridge := bridgeAddr
+			if workers > 1 {
+				if d, err := NewProxyDialer(cfg.ProxyURL); err == nil {
+					d.SetOptionsEx(splitRegions(cfg.ProxyRegionRotate), cfg.ProxySessTime,
+						parseProxyStyle(cfg.ProxyStyle), cfg.ProxyState, cfg.StickyEnabled(), cfg.ProxyRotateSession)
+					if len(poolSpecs) > 0 {
+						d.SetPoolNodes(poolSpecs, worker)
+					}
+					wDialer = d
+				}
+				browserProxy := cfg.CursorProxy
+				if browserProxy == "" {
+					browserProxy = cfg.ProxyURL
+				}
+				if browserProxy != "" {
+					if bd, berr := NewProxyDialer(browserProxy); berr == nil {
+						bd.SetOptionsEx(splitRegions(cfg.ProxyRegionRotate), cfg.ProxySessTime,
+							parseProxyStyle(cfg.ProxyStyle), cfg.ProxyState, cfg.StickyEnabled(), cfg.ProxyRotateSession)
+						if len(poolSpecs) > 0 && strings.TrimSpace(cfg.CursorProxy) == "" {
+							bd.SetPoolNodes(poolSpecs, worker)
+						}
+						if bd.Enabled() {
+							bridge, addr, berr2 := StartLocalHTTPBridgeWithDialer(bd)
+							if berr2 == nil {
+								defer bridge.Close()
+								wBrowserDialer = bd
+								wBridge = addr
+							}
+						}
+					}
+				}
+			}
+			runCursorWorker(ctx, a, cfg, store, panels[worker%len(panels)], wDialer, wBrowserDialer,
+				poolSpecs, wBridge, mailClient, &okCount, &failCount, count)
 		}(w)
 	}
 	wg.Wait()
@@ -277,10 +325,15 @@ func runCursorWorker(ctx context.Context, a *App, cfg Config, store *HotmailPool
 		cursorRunState.mu.Unlock()
 		a.emitBatchLog("info", "["+acc.Email+"] 分配到面板: "+panel.baseURL)
 		// 每个账号换一个出口 IP（节点池模式下换节点，固定代理模式下换会话）。
+		//
+		// 关键：换 IP 只能发生在「账号之间」，不能发生在「账号内部」。
+		// Cloudflare 的 Turnstile 会把挑战页和主页面、api.js、iframe
+		// 全部绑在同一个出口 IP 上判断，流程中途换 IP 会被判成
+		// “代理滥用”，直接回 “Unable to verify the user is human”。
 		if dialer != nil && len(poolSpecs) > 0 {
 			dialer.RotateSession()
 		}
-		if browserDialer != nil && len(poolSpecs) > 0 {
+		if browserDialer != nil {
 			browserDialer.RotateSession()
 		}
 		if name := browserDialer.CurrentNodeName(); name != "" {
@@ -294,7 +347,7 @@ func runCursorWorker(ctx context.Context, a *App, cfg Config, store *HotmailPool
 			ProxyBidge: bridgeAddr,
 			ProfileDir: filepath.Join(cursorTestDir(cfg), "chrome-profiles"),
 			FetchLink: func(ctx context.Context, notBefore time.Time) (string, error) {
-				return PollHotmailLink(ctx, mailClient, acc, notBefore, 2*time.Minute, "cursor-confirm")
+				return PollHotmailLink(ctx, mailClient, acc, notBefore, 3*time.Minute, "cursor-confirm")
 			},
 		}
 		// 单个账号最多试 2 次：第一次失败多半是出口 IP 不行，换节点/换会话再来一次。

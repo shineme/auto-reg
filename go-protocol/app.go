@@ -58,6 +58,7 @@ func NewApp() *App {
 
 // emitBatchLog 统一的批量日志事件发射。
 func (a *App) emitBatchLog(level, msg string) {
+	appendRecentLog(level, msg)
 	emitEvent("batch:log", map[string]string{
 		"time":    time.Now().Format("15:04:05"),
 		"level":   level,
@@ -77,6 +78,8 @@ func (a *App) shutdown(_ context.Context) {
 	}
 	a.preflightM.Unlock()
 	a.stopSupervised()
+
+	a.StopCFBinding()
 }
 
 // StartSupervised 监督批量：异常自动重启续跑，直到成功数达标、号池耗尽或点「停止」。
@@ -460,9 +463,9 @@ func shortSubscriptionLabel(raw string) string {
 	last := ""
 	if len(segs) > 0 {
 		last = segs[len(segs)-1]
-}
+	}
 	if last == "" {
-	return u.Host
+		return u.Host
 	}
 	return u.Host + "/" + last
 }
@@ -656,9 +659,9 @@ func (a *App) SearchMailboxes(cfg Config, query string, limit int) ([]MailboxOpt
 			if !strings.HasPrefix(lower, q) && !strings.Contains(lower, q) {
 				continue
 			}
-	}
+		}
 		out = append(out, MailboxOption{Email: acc.Email, Status: acc.Status, Note: note})
-	if len(out) >= limit {
+		if len(out) >= limit {
 			break
 		}
 	}
@@ -688,11 +691,11 @@ func (a *App) GetResultsPage(cfg Config, offset, limit int, query, sortBy string
 	}
 	raw, err := os.ReadFile(filepath.Join(cfg.OutputDir, "summary.json"))
 	if err != nil {
-	return ResultsPage{Rows: []AccountResult{}}, nil
+		return ResultsPage{Rows: []AccountResult{}}, nil
 	}
 	var sum BatchSummary
 	if err := json.Unmarshal(raw, &sum); err != nil {
-	return ResultsPage{Rows: []AccountResult{}}, nil
+		return ResultsPage{Rows: []AccountResult{}}, nil
 	}
 	rows := sum.Results
 	if rows == nil {
@@ -728,11 +731,11 @@ func (a *App) GetResultsPage(cfg Config, offset, limit int, query, sortBy string
 		offset = 0
 	}
 	if offset >= total {
-	return ResultsPage{Total: total, Offset: offset, Limit: limit, Rows: []AccountResult{}}, nil
+		return ResultsPage{Total: total, Offset: offset, Limit: limit, Rows: []AccountResult{}}, nil
 	}
 	end := offset + limit
 	if end > total {
-	end = total
+		end = total
 	}
 	return ResultsPage{Total: total, Offset: offset, Limit: limit, Rows: rows[offset:end]}, nil
 }

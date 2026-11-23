@@ -3,13 +3,13 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"net/http"
-	"time"
-	"path/filepath"
-	"os"
 	"io"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -109,6 +109,14 @@ func (s *WebServer) dispatch(name string, args []json.RawMessage) (any, error) {
 		return s.app.GetProgress(), nil
 	case "GetProgressLite":
 		return s.app.GetProgressLite(), nil
+	case "GetRecentLogs":
+		// args[0] 是 cfg、args[1] 是 email、args[2] 是 msgID，
+		// 这里复用 args[2] 传条数（不传则用默认 300 条）。
+		limit := 300
+		if len(args) > 2 {
+			_ = json.Unmarshal(args[2], &limit)
+		}
+		return GetRecentLogs(limit), nil
 	case "TestPanel":
 		return s.app.TestPanel(cfg)
 	case "ImportHotmail":
@@ -197,6 +205,20 @@ func (s *WebServer) dispatch(name string, args []json.RawMessage) (any, error) {
 	case "StopCursorBinding":
 		s.app.StopCursorBinding()
 		return nil, nil
+	case "StartCFBinding":
+		count := 0
+		if len(args) > 1 {
+			_ = json.Unmarshal(args[1], &count)
+		}
+		if err := s.app.StartCFBinding(cfg, count); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	case "StopCFBinding":
+		s.app.StopCFBinding()
+		return nil, nil
+	case "GetCFProgress":
+		return s.app.GetCFProgress(), nil
 	case "GetCursorProgress":
 		return s.app.GetCursorProgress(), nil
 	case "GetPlatformStatus":

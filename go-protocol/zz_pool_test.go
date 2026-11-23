@@ -43,4 +43,3 @@ func TestCheckFewNodes(t *testing.T) {
 	}
 	t.Logf("alive=%d/%d", alive, len(checked))
 }
-

@@ -5,6 +5,7 @@ package main
 import (
 	"flag"
 	"log"
+	"os"
 )
 
 // cliMain 是纯命令行入口（不含 Wails GUI），用于 VPS 上跑批量/测试。
@@ -29,9 +30,31 @@ func main() {
 	cursorProxy := flag.String("cursor-proxy", "", "proxy used by the Cursor browser (empty = use config proxy)")
 	platform := flag.String("platform", "", "run platform: minimax | cursor | both")
 	cursorTargetCount := flag.Int("cursor-target", 0, "cursor target count when -platform=cursor")
+	testCF := flag.Bool("test-cf", false, "run one Cloudflare registration test (hotmail pool + R2)")
+	cfBatch := flag.Bool("cf-batch", false, "run Cloudflare registration in batch from the hotmail pool")
+	cfCount := flag.Int("cf-count", 1, "how many Cloudflare accounts to register")
+	cfProxy := flag.String("cf-proxy", "", "proxy used by the CF browser (empty = use config proxy)")
+	cfResume := flag.String("cf-resume", "", "resume an already registered CF account (email) and only redo the R2/payment step")
+	cfFill := flag.Bool("cf-fill", false, "finish R2 for already registered CF accounts that are missing bucket/credentials")
+	cfFillCount := flag.Int("cf-fill-count", 0, "how many accounts to finish (0 = all)")
+	cfFillEmail := flag.String("cf-fill-email", "", "only finish this one account (email)")
+	cfStudio := flag.Bool("cf-studio", false, "push all saved CF R2 accounts to the R2 Studio API")
+	cfStudioBase := flag.String("cf-studio-base", "", "R2 Studio base url (override config)")
+	cfStudioKey := flag.String("cf-studio-key", "", "R2 Studio api key (override config)")
+	cfToken := flag.String("cf-token", "", "create a CF API token with an extra permission (e.g. Account Analytics Read) for a saved account")
+	cfTokenPerm := flag.String("cf-token-perm", "Account Analytics Read", "permission name for -cf-token")
+	cfR2 := flag.Bool("cf-r2", true, "enable R2 + bucket + S3 token after signup")
+	outputDir := flag.String("output-dir", "", "override output dir (where cloudflare/results lives)")
+	tsCheck := flag.Bool("turnstile-check", false, "run a standalone Cloudflare Turnstile self-check")
 	flag.Parse()
+	if *outputDir != "" {
+		os.Setenv("MINIMAX_OUTPUT_DIR", *outputDir)
+	}
 	if *cursorProxy != "" {
 		cursorBrowserProxy = *cursorProxy
+	}
+	if *cfProxy != "" {
+		cfBrowserProxyOverride = *cfProxy
 	}
 	if *platform != "" {
 		cliPlatform = *platform
@@ -41,10 +64,40 @@ func main() {
 	}
 
 	switch {
+	case *cfToken != "":
+		cfg := loadCLIConfig()
+		cfg.applyDefaults()
+		base, key := cfg.CFStudioBase, cfg.CFStudioKey
+		if *cfStudioBase != "" {
+			base = *cfStudioBase
+		}
+		if *cfStudioKey != "" {
+			key = *cfStudioKey
+		}
+		runCLICFAnalyticsToken(*cfToken, *cfTokenPerm, base, key)
+	case *cfStudio:
+		cfg := loadCLIConfig()
+		cfg.applyDefaults()
+		base, key := cfg.CFStudioBase, cfg.CFStudioKey
+		if *cfStudioBase != "" {
+			base = *cfStudioBase
+		}
+		if *cfStudioKey != "" {
+			key = *cfStudioKey
+		}
+		cfStudioImportBatch(cfg, base, key)
+	case *cfResume != "":
+		runCLICFResume(*cfResume)
+	case *cfFill:
+		runCLICFFill(*cfFillCount, *cfFillEmail)
 	case *cursorBatch:
 		runCLICursorBatch(*cursorPanel, *cursorKey, *cursorCount)
 	case *testCursor:
 		runCLITestCursor(*cursorPanel, *cursorKey, *cursorEmail)
+	case *cfBatch:
+		runCLICFBatch(*cfCount, *cfR2)
+	case *testCF:
+		runCLITestCF(*cfR2)
 	case *importPath != "":
 		runCLIImport(*importPath)
 	case *preflight:
@@ -67,7 +120,9 @@ func main() {
 		runCLIBatch(*count, *workers)
 	case *testOne:
 		runCLITestOne()
+	case *tsCheck:
+		runCLITurnstileCheck(*cursorProxy)
 	default:
-		log.Fatal("没有指定要跑的动作，试试 -batch / -supervised / -test-cursor")
+		log.Fatal("没有指定要跑的动作，试试 -batch / -supervised / -test-cursor / -turnstile-check")
 	}
 }

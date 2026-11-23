@@ -7,8 +7,6 @@ import (
 	"os"
 	"strings"
 	"time"
-
-	"github.com/gorilla/websocket"
 )
 
 // cursorUIState 是 Cursor 页面（deep-control / authenticator）的快照。
@@ -20,8 +18,8 @@ type cursorUIState struct {
 	HasPassword bool     `json:"hasPassword"`
 	HasName     bool     `json:"hasName"`
 	Buttons     []string `json:"buttons"`
-	BtnsHTML   []string `json:"btnsHtml"`
-	CTA        []string `json:"cta"`
+	BtnsHTML    []string `json:"btnsHtml"`
+	CTA         []string `json:"cta"`
 	Inputs      []string `json:"inputs"`
 	Text        string   `json:"text"`
 	DeepControl bool     `json:"deepControl"`
@@ -67,8 +65,18 @@ const cursorUIHelperJS = `
       if (el) { return el; }
     }
     if (kind === 'code') {
-      var fb = document.querySelector('input[name=code]');
+      // magic-code 页的汇总输入框经常被 CSS 藏起来（opacity:0），
+      // 真正可见的是一排无 name 的 digit box；不能因为 visible=false 就漏判。
+      var fb = document.querySelector('input[name=code], input[autocomplete=one-time-code]');
       if (fb) { return fb; }
+      var boxes = Array.prototype.slice.call(document.querySelectorAll('input[type=text],input[inputmode=numeric]'))
+        .filter(function (i) {
+          if (!i || i.disabled) return false;
+          if (i.name === 'email' || i.type === 'password' || i.type === 'hidden') return false;
+          var r = i.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+      if (boxes.length >= 4) { return boxes[0]; }
     }
     return null;
   }
@@ -206,11 +214,14 @@ const cursorUIHelperJS = `
     for (var i = 0; i < btns.length; i++) {
       if (btns[i].toLowerCase().indexOf('continue to sign in') >= 0) { deep = true; }
     }
+    var onMagic = /\/magic-code/i.test(location.href) ||
+      /check your email|查看您的邮箱|输入发送到|enter the code|verification code/i.test(body);
+    var hasCodeField = !!document.querySelector('input[name=code], input[autocomplete=one-time-code]');
     return {
       url: location.href,
       host: location.hostname,
       hasEmail: !!email,
-      hasCode: !!code,
+      hasCode: !!code || onMagic || hasCodeField,
       hasPassword: !!pwd,
       hasName: !!name,
       buttons: btns.slice(0, 20),
@@ -313,6 +324,208 @@ var cursorCodeSubmitWords = []string{
 	"登录", "验证", "确认", "继续", "提交",
 }
 
+// cursorMagicCodeWords 是「邮箱验证码登录」按钮的候选文案。
+// Cursor 已存在账号的密码页上，密码提交按钮会被 Turnstile 锁死，
+// 必须改点这个按钮走 magic-code 路径。
+var cursorMagicCodeWords = []string{
+	"email sign-in code", "email sign in code", "email sign-in",
+	"sign-in code", "sign in code", "magic code",
+	"verification code", "验证码", "邮箱登录", "邮箱验证码", "验证码登录",
+}
+
+// forceClickMagicCode 强制点「邮箱验证码登录」。
+// 不走 visible()/disabled 过滤：密码页的 Sign in 被 Turnstile 锁死时，
+// 这个按钮通常仍可点；用文案/value 双通道定位，避免 CSS 选择器漏匹配。
+func (b *cursorBrowser) forceClickMagicCode(ctx context.Context) string {
+	// 注意：不要在这里用 bot_detection_token 做硬门槛。
+	// 实测（本地 + VPS）token 经常一直是 0，但页面在后台完成风控后
+	// magic-code 提交照样能成功；卡在 token 上反而永远进不去验证码页。
+	if tokLen := b.botDetectionTokenLen(ctx); tokLen <= 0 {
+		cursorDebug("magic-code click without bot_detection_token (allowed)")
+	}
+	// 先取按钮中心坐标，再发真实鼠标事件。
+	// 之前只用 el.click()：日志里像点成功了，但 React/WorkOS 表单不跳转，
+	// 页面一直停在密码页，最终被判「无法切换到邮箱验证码登录」。
+	v, err := b.evalJS(ctx, `(function(){
+  try {
+    var byVal = document.querySelector('button[value="magic-code"], button[name="intent"][value="magic-code"], [value="magic-code"]');
+    var words = ['email sign-in code','email sign in code','email sign-in','sign-in code','sign in code','magic code','verification code','验证码','邮箱登录','邮箱验证码','验证码登录'];
+    var all = Array.prototype.slice.call(document.querySelectorAll('button, a[role=button], [role=button], input[type=submit]'));
+    var el = byVal;
+    if (!el) {
+    for (var w = 0; w < words.length; w++) {
+      var want = words[w];
+      for (var i = 0; i < all.length; i++) {
+        var cand = all[i];
+        var t = (cand.innerText || cand.value || cand.textContent || '').trim().toLowerCase();
+        if (!t) continue;
+        if (t === want || t.indexOf(want) >= 0) {
+          el = cand;
+          break;
+        }
+      }
+      if (el) break;
+    }
+    }
+    if (!el) return '';
+    try { el.disabled = false; } catch (e) {}
+    try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
+    var r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return '';
+    // 注意：绝对不要调用 form.requestSubmit() / form.submit()。
+    // React 19 会把表单 action 换成 javascript:throw(new Error(
+    // "A React form was unexpectedly submitted..."))，原生提交一旦触发
+    // 就会抛错并中止流程，页面永远停在密码页。
+    // 这里先发一个 DOM click（走 React 的 onClick），Go 侧再补一次
+    // CDP 可信鼠标事件；两条通道任一生效即可。
+    var form = el.form || (el.closest && el.closest('form'));
+    var reactClicked = false;
+    try { el.click(); reactClicked = true; } catch (e) {}
+    var covered = false, top = '';
+    try {
+      var tp = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      if (tp) {
+        covered = !(tp === el || (el.contains && el.contains(tp)));
+        top = (tp.tagName || '') + '|' + ((tp.innerText || tp.value || '').trim().slice(0, 24));
+      }
+    } catch (e) {}
+    // React 是否已经 hydrate：hydrate 后元素上会挂 __reactProps$ / __reactFiber$。
+    // 如果为 0，说明页面只是 SSR 静态快照，点按钮只会走原生提交（React 会抛
+    // "A React form was unexpectedly submitted"），所以永远不跳转。
+    var reactKeys = 0;
+    try {
+      reactKeys = Object.keys(el).filter(function(k) {
+        return k.indexOf('__reactProps') === 0 || k.indexOf('__reactFiber') === 0;
+      }).length;
+    } catch (e) {}
+    return JSON.stringify({
+      label: (el.innerText || el.value || 'magic-code').trim(),
+      x: r.x + r.width / 2,
+      y: r.y + r.height / 2,
+      disabled: !!el.disabled,
+      submitted: reactClicked,
+      covered: covered,
+      top: top,
+      reactKeys: reactKeys,
+      ready: document.readyState,
+      formAction: form ? (form.getAttribute('action') || '') : '',
+      method: form ? (form.getAttribute('method') || '') : '',
+      botToken: (function(){
+        var t = document.querySelector('input[name="bot_detection_token"]');
+        return t && t.value ? t.value.length : 0;
+      })()
+    });
+  } catch (e) { return ''; }
+})()`, false)
+	if err != nil {
+		return ""
+	}
+	switch x := v.(type) {
+	case string:
+		if strings.TrimSpace(x) == "" {
+			return ""
+		}
+		var info struct {
+			Label      string  `json:"label"`
+			X          float64 `json:"x"`
+			Y          float64 `json:"y"`
+			Disabled   bool    `json:"disabled"`
+			Submitted  bool    `json:"submitted"`
+			Covered    bool    `json:"covered"`
+			Top        string  `json:"top"`
+			ReactKeys  int     `json:"reactKeys"`
+			Ready      string  `json:"ready"`
+			FormAction string  `json:"formAction"`
+			Method     string  `json:"method"`
+			BotToken   int     `json:"botToken"`
+		}
+		if json.Unmarshal([]byte(x), &info) != nil || (info.X == 0 && info.Y == 0) {
+			return ""
+		}
+		cursorDebug("magic-code click label=%q disabled=%v reactClick=%v covered=%v top=%q reactKeys=%d ready=%q action=%q method=%q botToken=%d",
+			info.Label, info.Disabled, info.Submitted, info.Covered, info.Top, info.ReactKeys, info.Ready, info.FormAction, info.Method, info.BotToken)
+		// 只发可信鼠标事件（press → 80ms → release），模拟真人点击。
+		// 之前的 requestSubmit 会触发 React 19 的表单保护，必须去掉。
+		_, _ = b.sendWait(ctx, "Input.dispatchMouseEvent", map[string]any{
+			"type": "mouseMoved", "x": info.X, "y": info.Y, "button": "none",
+		})
+		time.Sleep(40 * time.Millisecond)
+		_, _ = b.sendWait(ctx, "Input.dispatchMouseEvent", map[string]any{
+			"type": "mousePressed", "x": info.X, "y": info.Y,
+			"button": "left", "buttons": 1, "clickCount": 1,
+		})
+		time.Sleep(80 * time.Millisecond)
+		_, _ = b.sendWait(ctx, "Input.dispatchMouseEvent", map[string]any{
+			"type": "mouseReleased", "x": info.X, "y": info.Y,
+			"button": "left", "buttons": 0, "clickCount": 1,
+		})
+		if info.Label == "" {
+			return "magic-code"
+		}
+		return info.Label
+	default:
+		return ""
+	}
+}
+
+// botDetectionTokenLen 读 WorkOS 密码页的 bot_detection_token 长度。
+// 没有这个字段（或值为空）时，magic-code / Sign in 提交都会被静默丢弃。
+func (b *cursorBrowser) botDetectionTokenLen(ctx context.Context) int {
+	v, err := b.evalJS(ctx, `(function(){
+  try {
+    var el = document.querySelector('input[name="bot_detection_token"]');
+    if (!el || !el.value) return 0;
+    return el.value.length;
+  } catch (e) { return 0; }
+})()`, false)
+	if err != nil {
+		return 0
+	}
+	if f, ok := v.(float64); ok {
+		return int(f)
+	}
+	return 0
+}
+
+// waitBotDetectionToken 等 bot_detection_token / Turnstile token 就绪。
+// 返回最终 token 长度；超时仍为 0。
+func (b *cursorBrowser) waitBotDetectionToken(ctx context.Context, timeout time.Duration) int {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if n := b.botDetectionTokenLen(ctx); n > 0 {
+			return n
+		}
+		if n := b.cfTurnstileTokenLen(ctx); n > 0 {
+			return n
+		}
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	return 0
+}
+
+// waitMagicCodePage 点完 magic-code 后等页面真正进入验证码态。
+func (b *cursorBrowser) waitMagicCodePage(ctx context.Context, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		st, err := b.cursorUIState(ctx)
+		if err == nil && st != nil {
+			if st.HasCode || strings.Contains(strings.ToLower(st.URL), "/magic-code") {
+				return true
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(700 * time.Millisecond):
+		}
+	}
+	return false
+}
+
 // cursorDisplayName 用邮箱前缀生成一个显示名。
 func cursorDisplayName(email string) string {
 	name := email
@@ -326,7 +539,18 @@ func cursorDisplayName(email string) string {
 	}
 	return name
 }
+
 // cursorDebug 输出调试日志（MINIMAX_CURSOR_DEBUG=1 时开启）。
+// cursorTrimText 把页面长文本压成一行，便于写进调试日志。
+func cursorTrimText(text string) string {
+	t := strings.Join(strings.Fields(text), " ")
+	const max = 240
+	if len(t) > max {
+		return t[:max] + "…"
+	}
+	return t
+}
+
 func cursorDebug(format string, args ...any) {
 	if os.Getenv("MINIMAX_CURSOR_DEBUG") != "1" {
 		return
@@ -437,59 +661,19 @@ func (b *cursorBrowser) clickAtReal(ctx context.Context, text string) (bool, err
 
 // openNewTab 在同一个浏览器里新开一个标签页打开链接（确认链接必须留在原浏览器里）。
 func (b *cursorBrowser) openNewTab(ctx context.Context, url string) error {
-	if b.bws == nil {
+	if b.bc == nil {
 		return fmt.Errorf("浏览器级连接不可用")
 	}
-	b.bmsgID++
-	id := b.bmsgID
-	payload, err := json.Marshal(map[string]any{
-		"id": id, "method": "Target.createTarget", "params": map[string]any{"url": url},
-	})
-	if err != nil {
-		return err
-	}
-	_ = b.bws.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	if err := b.bws.WriteMessage(websocket.TextMessage, payload); err != nil {
-		return err
-	}
-	return nil
+	_, err := b.bc.send("Target.createTarget", map[string]any{"url": url}, "", 20*time.Second)
+	return err
 }
 
 // browserSend 发一条浏览器级 CDP 命令并等它的结果。
 func (b *cursorBrowser) browserSend(ctx context.Context, method string, params map[string]any, sessionID string) (map[string]any, error) {
-	if b.bws == nil {
+	if b.bc == nil {
 		return nil, fmt.Errorf("浏览器级连接不可用")
 	}
-	b.bmsgID++
-	id := b.bmsgID
-	payload := map[string]any{"id": id, "method": method, "params": params}
-	if sessionID != "" {
-		payload["sessionId"] = sessionID
-	}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	_ = b.bws.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	if err := b.bws.WriteMessage(websocket.TextMessage, data); err != nil {
-		return nil, err
-	}
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		_ = b.bws.SetReadDeadline(time.Now().Add(20 * time.Second))
-		_, raw, err := b.bws.ReadMessage()
-		if err != nil {
-			return nil, err
-		}
-		var msg map[string]any
-		if json.Unmarshal(raw, &msg) != nil {
-			continue
-		}
-		if mid, ok := msg["id"].(float64); ok && int(mid) == id {
-			return msg, nil
-		}
-	}
-	return nil, fmt.Errorf("%s 超时", method)
+	return b.bc.send(method, params, sessionID, 20*time.Second)
 }
 
 // openConfirmTab 在同一浏览器新开标签打开确认链接，并点下页面上的 Confirm。

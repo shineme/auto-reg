@@ -20,6 +20,14 @@ var codePatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)Your verification code is:\s*(\d{6})\b`),
 	regexp.MustCompile(`(?i)verification code[:\s]*(\d{6})\b`),
 	regexp.MustCompile(`(?i)(?:code|验证码)[^\d]{0,12}(\d{6})\b`),
+	// Cloudflare 的「登录二次验证」是 7 位码（形如 4529212），
+	// 而且邮件里是 “Enter this code ... 4529212”，
+	// 前面不一定跟 “code” 这个词（正则里 [^\d]{0,12} 只允许 12 个非数字字符，
+	// 但 “Enter this code on the challenge page to continue:” 太长，会匹配不上）。
+	// 所以这里额外加一条 7 位规则，并且允许更长的前缀。
+	regexp.MustCompile(`(?i)(?:code|verification)[^\d]{0,120}(\d{7})\b`),
+	regexp.MustCompile(`(?i)continue:\s*(\d{7})\b`),
+	regexp.MustCompile(`(?i)challenge page to continue:\s*(\d{7})\b`),
 }
 
 var htmlTagRe = regexp.MustCompile(`<[^>]+>`)
