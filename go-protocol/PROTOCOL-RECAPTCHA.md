@@ -223,3 +223,133 @@ zooproxy 同一个 sid 也会给不同 IP（例：41.242.160.5 vs 41.242.161.5�
 
 => **出票这一步目前只能真浏览器**；其余（预热 / 注册设备 / 发码 / 登录 / 授权 / 落库 / 签到）
 已全部纯协议。想再快只能从「复用 Chrome 会话 + 并发」下手，而不是继续补 jsdom 环境。
+
+---
+
+## 2026-11-25 纯协议出票：根因定位与四个决定性修复
+
+上一节说「出票只能真浏览器」。这一节把那个结论推翻了 —— 1200063 的根因不是
+「jsdom 天生分数低」，而是**四个具体的实现缺陷**。修完后 `/clr` 从 Google 的
+400 malformed 变成 200 正常响应，token 长度也逼近真实浏览器。
+
+### 修复 1：`/clr` 缺 `Content-Type`（真正的根因）
+
+引擎源码（`recaptcha__zh_cn.js` @790600）：
+
+```js
+d6.prototype.send = function(p,R,k,S,F,O,I,G,Z){
+  ... F={method:p.QD(), headers:{"Content-Type": p["qR"] ? p["qR"] : VE}, body:p.AP(), d8:R} ...
+  A.S(fetch(p.cC.toString(),F), ...)
+```
+
+`Content-Type` 取自实例字段 `qR`；VM 的 `Bc` 实例没有这个字段 → 头被省掉。
+对照实验（同一份 body，只改这一个头）：
+
+| 组合 | Google 响应 |
+|---|---|
+| 裸 protobuf + `content-type: application/x-protobuf` | **200 空响应（正常）** |
+| 裸 protobuf + `application/octet-stream` | 400 malformed |
+| 裸 protobuf + 无 content-type | 400 malformed |
+| base64 文本 + 任意 ct | 400 malformed |
+
+VM 一直收到的是 Google 的 **HTML 错误页**（1664 字节，
+`"The server cannot process the request because it is malformed"`），
+被误判成「人机验证未通过」，实际是**请求体格式被直接拒绝**，根本没走到评分那一步。
+
+### 修复 2：跨 realm `instanceof` 把请求体撑成 3 倍
+
+`/clr` 的 protobuf body 是 **worker realm** 里 `new` 出来的 `Uint8Array`，
+而 `fetchVia` 跑在 Node realm —— `body instanceof Uint8Array` **跨 realm 恒为 false**！
+于是落进 fallback：`String(body)` 把字节变成 `"12,34,56,..."` 逗号串，
+长度 **2037 → 6804（×3.34）**，Google 收到的是垃圾。
+
+修法：统一用 `Object.prototype.toString` tag + `ArrayBuffer.isView`
+（两者都认内部槽，跨 realm 安全）。见 `bodyToBuf()`。
+
+### 修复 3：`/clr` 的 Origin / Referer 是错的
+
+真实浏览器（CDP 实测）里 `/clr` 由**站点页面**发出：
+
+```
+[clr-origin] type=script stack=https://www.gstatic.com/recaptcha/releases/DqDoLJq.../recaptcha__zh_cn.js::
+            frameId=<account.minimax.io 的页面 target>
+Referer: https://account.minimax.io/
+```
+
+VM 却按 anchor iframe 发：`origin: https://www.google.com`、`referer: <anchor url>`。
+token 会被绑到 google.com 而不是 account.minimax.io → MiniMax 必然 1200063。
+已改为 `origin: https://account.minimax.io` + `referer: https://account.minimax.io/`，
+并补上 `sec-fetch-mode: cors / dest: empty / site: cross-site`。
+
+### 修复 4：UA / TLS 指纹版本互相打架
+
+curl_cffi 的 `impersonate=chrome` 实际是 **Chrome 150** 的 TLS+HTTP2 指纹，
+而请求头里写的是 `Chrome/158` + `sec-ch-ua "Chromium";v="158"`。
+Google 一比就知道「声称 158、TLS 却是 150」→ 伪造指纹。
+现已三者统一到 **150**（UA / sec-ch-ua / navigator.userAgentData / impersonate）。
+
+另外顺手去掉自发发送的 `sec-ch-ua-arch/bitness/full-version/model/...`
+与 `x-browser-channel/x-browser-year/x-client-data` —— 高熵提示只有服务端
+`Accept-CH` 协商后才会发，自发发送本身就是「伪造」特征。
+
+## BotGuard 信号的真实含义（用户关心的「worker 侧时序/渲染痕迹」）
+
+`/clr` 请求体是 protobuf：
+
+```
+f1 = sitekey
+f2 = anchor token（服务端下发的短期载荷）
+f3 = 引擎 release
+f4 = { f3=1, f5=信号表, f7=2, f8=20000(anchor-ms), f9=30000(execute-ms) }
+f5 = 信号表：每条 = { id, ts1(开始), ts2(耗时) }
+```
+
+**信号不是「某个 API 的返回值」，而是引擎内部一次 RPC 调用的时间跨度**：
+
+| 信号 id | 采集 realm | VM 实测 ts1/ts2 | 真实浏览器 ts1/ts2 |
+|---|---|---|---|
+| 1 | anchor realm | 5172 / 5174 | 43477 / 1749 |
+| 2 | anchor realm | 10346 / 129 | 45227 / 46 |
+| 15 | anchor realm | 5236 / 4942 | 43532 / 1652 |
+| 6 | page realm | 10373 / 89 | 45239 / 30 |
+| 11 | page realm | 10373 / 11 | 45239 / 12 |
+| 3 | （未定位） | 5037 / 8314 | 29071 / 17428 |
+| 4 | （未定位） | 10478 / 2867 | 45275 / 1220 |
+| **20** | **worker realm** | **缺失** | **15701 / 5955** |
+
+采集入口就是引擎的 RPC 注册函数，新 release 叫 `J4.w1(fn,id)` → `J4.tr(fn,id,cb)`
+（旧 release 叫 `m0.vE(fn,id)`）。给这两个函数打补丁就能拿到
+「哪个信号 id、在哪个 realm、第几毫秒被注册」。
+
+### 当前唯一未解的一环：worker realm 一条信号都没注册
+
+给 worker realm 装 `J4.w1` / `J4.tr` 探针后：
+
+- `dump/w1-worker.json` = **空**（一次采集注册都没有）
+- `dump/worker-trace.json` = 10620 次全局访问 —— 引擎**确实在跑**、
+  确实读了 `navigator/screen/crypto/PerformanceObserver/Notification`，
+  也确实定义了 `recaptcha` 全局，但**从不注册任何采集器**
+- `globalThis.botguard` 在 worker realm 里是 `undefined`
+
+同时验证了两条边界：
+
+1. `/clr` 是 **worker realm** 发的 —— 一旦把 worker 的 `document` stub 去掉
+   （`V3_WORKER_NODOC=1`），worker 彻底哑火，`/clr` 改由 page realm 代发，
+   `f3` 立刻从 `DqDoLJqJmjhqr0vRwNZ2MCHA` 变成 `4i3aN5wAweL7i3ADI7BSX4B-`。
+2. page realm 与 worker realm 的引擎 release **必须分开**：
+   page 用旧 release（4i3aN5）时 anchor token 能正常流到页面 realm（f2 有值）；
+   page 也换成 DqDoLJq 时 token 传不进来，`f2` 直接变空。
+
+=> 下一步要做的，是搞清楚 worker realm 里引擎在「读完指纹」之后、
+**卡在哪个条件**上不往下走（大概率是 `WorkerGlobalScope` / `importScripts` /
+`location` / `self.onmessage` 之一的语义判定）。探针已就位
+（`V3_W1LOG=1` + `V3_TRACE=1` → `dump/w1-*.json` + `dump/worker-trace.json`），
+改完 worker realm 语义即可立刻验证 id=20 是否出现。
+
+## 批量（真浏览器路径）现状
+
+`minimax-cli-fp5.exe -batch -count 1000 -workers 2`，2 路对 2 面板
+（`200.open-traffic.com` / `100.open-traffic.com`），
+出口 `socks5://5v8rrjwzio51283-region-JP-sid-...-t-15@us-eu.zooproxy.com:5000`。
+2026-11-25 01:40 进度：**成功 125 / 1000，失败 168**，仍在跑。
+

@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -797,24 +798,64 @@ if uaResp, uerr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
 			if u == "" {
 				continue
 			}
+			// ★ /clr 是哪个 realm 发的？（页面 vs anchor iframe vs worker）
+			//   initiator 里带 type=script / frameId，能定位发出方。
+			//   真实浏览器的 /clr f3(release) = worker 的引擎版本（DqDoLJq），
+			//   说明 /clr 实际是 worker realm 发的。
+			if strings.Contains(u, "/clr") {
+				// 打印 /clr 的完整请求头（纯协议版要逐字节复刻）
+				if hs, ok := req["headers"].(map[string]any); ok {
+					keys := make([]string, 0, len(hs))
+					for k := range hs {
+						keys = append(keys, k)
+					}
+					sort.Strings(keys)
+					for _, k := range keys {
+						fmt.Printf("[clr-hdr] %s: %v\n", k, hs[k])
+					}
+				}
+				if ini, ok := ev.Params["initiator"].(map[string]any); ok {
+					it, _ := ini["type"].(string)
+					iu, _ := ini["url"].(string)
+					stack := ""
+					if st, ok := ini["stack"].(map[string]any); ok {
+						if cfl, ok := st["callFrames"].([]any); ok && len(cfl) > 0 {
+							if cf0, ok := cfl[0].(map[string]any); ok {
+								cfu, _ := cf0["url"].(string)
+								cfn, _ := cf0["functionName"].(string)
+								stack = cfu + "::" + cfn
+							}
+						}
+					}
+					fmt.Printf("[clr-origin] type=%s initiatorUrl=%s stack=%s frameId=%v\n", it, iu, stack, ev.Params["frameId"])
+				}
+			}
 			if strings.Contains(u, "google.com") || strings.Contains(u, "gstatic.com") {
 				fmt.Printf("[net] %s %s (%s)\n", method, u, typ)
 			}
 			// 把 reCAPTCHA 真正出票那次请求（/clr 或 /reload）的请求体落盘，
 		// 用来和纯协议版本逐字节对比。
-			if !strings.Contains(u, "/clr") && !strings.Contains(u, "/reload") {
+		// ★ /anchor 也要放行：anchor iframe 才是 BotGuard 真正干活的 realm，
+		//   探针要进那个 target 里取 window.botguard / recaptcha-token。
+		if !strings.Contains(u, "/clr") && !strings.Contains(u, "/reload") && !strings.Contains(u, "/anchor") {
 				continue
 			}
 			reqID, _ := ev.Params["requestId"].(string)
 			body := ""
-			if pd, ok := req["postData"].(string); ok {
-				body = pd
-			}
-			if body == "" && reqID != "" {
+			// ★ 必须用 Network.getRequestPostData 取完整 body：
+			//   requestWillBeSent 里的 postData 会被 Chrome 截断
+			//   （真实浏览器的 /clr body 有 247KB+，事件里只剩 2KB），
+			//   而 BotGuard 的富化载荷就在这 247KB 里，必须完整落盘才能对比。
+			if reqID != "" {
 				if gp, gerr := cdp.call(ctx, "Network.getRequestPostData", map[string]any{"requestId": reqID}, sessionID); gerr == nil {
-					if b, ok := gp["postData"].(string); ok {
+					if b, ok := gp["postData"].(string); ok && b != "" {
 						body = b
 					}
+				}
+			}
+			if body == "" {
+				if pd, ok := req["postData"].(string); ok {
+					body = pd
 				}
 			}
 			dumpDir := strings.TrimSpace(os.Getenv("MINIMAX_FP_DUMP"))
@@ -825,6 +866,158 @@ if uaResp, uerr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
 				fname := fmt.Sprintf("clr-body-%d.bin", time.Now().UnixNano())
 				_ = os.WriteFile(filepath.Join(dumpDir, fname), []byte(body), 0o644)
 				fmt.Printf("[net] %s %s body=%dB -> %s\n", method, u, len(body), fname)
+			}
+			// 同时把 anchor iframe 页面里的隐藏域 recaptcha-token 落盘，
+			// 用来核对「/clr 的 f2 是不是就是隐藏域里的那个值」。
+			// 注意：token 在 anchor iframe（独立 target）里，
+			// 必须用 Target.getTargets 找到它自己的 sessionId 才能取到。
+			if strings.Contains(u, "/anchor") {
+				func() {
+					dd := strings.TrimSpace(os.Getenv("MINIMAX_FP_DUMP"))
+					if dd == "" {
+						dd = filepath.Join(c.ProfileRoot, "ticket-dump")
+					}
+					tg, terr := cdp.call(ctx, "Target.getTargets", map[string]any{})
+					if terr != nil {
+						fmt.Printf("[anchor-probe] getTargets 失败: %v\n", terr)
+						return
+					}
+					list, _ := tg["targetInfos"].([]any)
+				// ★ 列出所有 target（含 worker），并逐个找 recaptcha-token 隐藏域。
+				//   真实浏览器每次 anchor 请求会返回两个不同长度的 token
+				//   （实测 1934B 和 1913B）—— 分别属于 anchor iframe 和 worker realm。
+				//   纯协议版必须复现这两个 realm 的分工。
+				for _, it0 := range list {
+					im0, _ := it0.(map[string]any)
+					tu0, _ := im0["url"].(string)
+					tt0, _ := im0["type"].(string)
+					ts0, _ := im0["targetId"].(string)
+					if tt0 == "worker" || tt0 == "shared_worker" || tt0 == "service_worker" || tt0 == "iframe" {
+						fmt.Printf("[target2] type=%s id=%s url=%s\n", tt0, ts0, tu0[:min(150, len(tu0))])
+					}
+					if tu0 == "" || tu0 == "about:blank" {
+						continue
+					}
+					fmt.Printf("[target] type=%s id=%s url=%s\n", tt0, ts0, tu0[:min(120, len(tu0))])
+				}
+					for _, it := range list {
+						im, _ := it.(map[string]any)
+						tu, _ := im["url"].(string)
+						ts, _ := im["targetId"].(string)
+					// ★ worker target：真实浏览器的 /clr 就是 worker realm 发的，
+					//   而且 worker 里会跑 BotGuard 的信号采集（含真实浏览器有、
+					//   jsdom VM 缺的那条 id=20）。
+					//   这里 attach 进去把 worker 的关键状态导出来做对照。
+					ity, _ := im["type"].(string)
+					if ity == "worker" || ity == "shared_worker" {
+						att, aerr := cdp.call(ctx, "Target.attachToTarget", map[string]any{"targetId": ts, "flatten": true}, sessionID)
+						if aerr == nil {
+							asid, _ := att["sessionId"].(string)
+							// 先在 worker realm 里 hook 信号上报入口，
+							// 这样才能看到真实浏览器采集了哪些 id、每次的调用栈。
+							hookJS := `(function(){
+  if (globalThis.__mmW1Hooked) return 'already';
+  globalThis.__mmW1Hooked = true;
+  globalThis.__mmW1 = [];
+  // 引擎把 J4 挂在闭包里，但会通过 self/globalThis 暴露一部分。
+  // 直接扫 self 上所有属性，找带 w1 的对象并 hook。
+  function hookObj(o, path){
+    if (!o || (typeof o!=='object' && typeof o!=='function')) return;
+    try{
+      if (typeof o.w1 === 'function' && !o.__mmHooked){
+        var orig = o.w1;
+        o.__mmHooked = true;
+        o.w1 = function(p,R){
+          try{ globalThis.__mmW1.push({id:R, t:Math.round((performance.now?performance.now():0)*100)/100, stack:(new Error()).stack.split('\n').slice(1,6).join(' | ').slice(0,500)}); }catch(e){}
+          return orig.apply(this, arguments);
+        };
+      }
+    }catch(e){}
+  }
+  hookObj(globalThis, 'self');
+  try{ hookObj(globalThis.botguard, 'botguard'); }catch(e){}
+  var iv = setInterval(function(){
+    try{
+      var keys = Object.getOwnPropertyNames(globalThis);
+      for (var i=0;i<keys.length;i++){ try{ hookObj(globalThis[keys[i]], keys[i]); }catch(e){} }
+    }catch(e){}
+  }, 10);
+  setTimeout(function(){ clearInterval(iv); }, 25000);
+  return 'hooked';
+})()`
+							if _, herr := cdp.call(ctx, "Runtime.evaluate", map[string]any{"expression": hookJS}, asid); herr != nil {
+								fmt.Printf("[worker-probe] hook 失败: %v\n", herr)
+							}
+							r2, e2 := cdp.call(ctx, "Runtime.evaluate", map[string]any{
+								"expression": `(function(){
+  var out = {url: (typeof location!=='undefined'?location.href:'-'), keys: Object.getOwnPropertyNames(self).slice(0,80)};
+  try { out.perf = (typeof performance!=='undefined'&&performance.now)?Math.round(performance.now()):-1; } catch(e){}
+  try { out.nav = {ua: navigator.userAgent, lang: navigator.language, hc: navigator.hardwareConcurrency, dm: navigator.deviceMemory, plat: navigator.platform, webdriver: navigator.webdriver, plugins: navigator.plugins?navigator.plugins.length:-1, mime: navigator.mimeTypes?navigator.mimeTypes.length:-1}; } catch(e){}
+  try { out.doc = (typeof document!=='undefined') ? {ready: document.readyState, hidden: document.hidden, vis: document.visibilityState} : 'NO-DOCUMENT'; } catch(e){ out.doc='ERR '+String(e); }
+  try { out.mmW1 = (globalThis.__mmW1||[]).length; } catch(e){}
+  try { out.bg = typeof globalThis.botguard; } catch(e){}
+  try { out.perfLog = (globalThis.__mmPerfLog||[]).length; } catch(e){}
+  return JSON.stringify(out);
+})()`,
+							}, asid)
+							if e2 == nil {
+								if rv, ok := r2["result"].(map[string]any); ok {
+									if val, ok2 := rv["value"].(string); ok2 && val != "" {
+										fmt.Printf("[worker-probe] %s %s\n", ts[:8], val[:min(1400, len(val))])
+									}
+								}
+							} else {
+								fmt.Printf("[worker-probe] eval 失败: %v\n", e2)
+							}
+						}
+						continue
+					}
+						if !strings.Contains(tu, "/recaptcha/enterprise/anchor") {
+							continue
+						}
+						att, aerr := cdp.call(ctx, "Target.attachToTarget", map[string]any{"targetId": ts, "flatten": true}, sessionID)
+						if aerr != nil {
+						fmt.Printf("[anchor-probe] attach 失败: %v\n", aerr)
+							continue
+						}
+						asid, _ := att["sessionId"].(string)
+						r2, e2 := cdp.call(ctx, "Runtime.evaluate", map[string]any{
+							"expression": "(function(){var e=document.getElementById('recaptcha-token');return e&&e.value?e.value:'';})()",
+						}, asid)
+						if e2 != nil {
+						fmt.Printf("[anchor-probe] 读 token 失败: %v\n", e2)
+							continue
+						}
+						if v, ok := r2["result"].(map[string]any); ok {
+							if val, ok2 := v["value"].(string); ok2 && val != "" {
+								_ = os.MkdirAll(dd, 0o755)
+								_ = os.WriteFile(filepath.Join(dd, fmt.Sprintf("anchor-token-%d.txt", time.Now().UnixNano())), []byte(val), 0o644)
+						fmt.Printf("[net] anchor token len=%d saved\n", len(val))
+					}
+					// ★ anchor realm 探针（排障用）：
+					//   BotGuard 的测量管线依赖 window.botguard，
+					//   纯协议（jsdom）版本里它缺失 → 整条测量链断掉，
+					//   /clr 的 f5 少一条 id=20 信号、时间轴也明显偏短。
+					//   这里把真实浏览器 anchor iframe 里的关键状态导出来对照。
+					if probeJS := strings.TrimSpace(os.Getenv("MINIMAX_ANCHOR_PROBE")); probeJS != "" {
+						pr, perr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
+							"expression": probeJS,
+						}, asid)
+						if perr != nil {
+							fmt.Printf("[anchor-probe] 失败: %v\n", perr)
+						} else {
+							_ = os.MkdirAll(dd, 0o755)
+							out := ""
+							if rv, ok := pr["result"].(map[string]any); ok {
+								out, _ = rv["value"].(string)
+							}
+							_ = os.WriteFile(filepath.Join(dd, fmt.Sprintf("anchor-probe-%d.txt", time.Now().UnixNano())), []byte(out), 0o644)
+							fmt.Printf("[anchor-probe] saved %dB\n", len(out))
+						}
+					}
+				}
+					}
+				}()
 			}
 		}
 	}
