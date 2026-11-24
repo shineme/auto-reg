@@ -59,3 +59,29 @@ func isUserCodeExpiredErr(err error) bool {
 	}
 	return false
 }
+
+// isTicketTransientErr 判断取票失败是否属于「换一次出口就能好」的偶发问题。
+//
+// - "did not become ready"：Chrome 起来了但页面没加载出来
+//   （常见于出口节点抖动，或同一时刻开了太多 Chrome 被系统限流）
+// - "returned no ticket"：reCAPTCHA 脚本没跑完
+//
+// 这两类都不代表邮箱或账号有问题，重试即可。
+func isTicketTransientErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	marks := []string{
+		"did not become ready",
+		"returned no ticket",
+		"无效票据",
+		"no ticket",
+	}
+	for _, m := range marks {
+		if strings.Contains(s, m) {
+			return true
+		}
+	}
+	return false
+}

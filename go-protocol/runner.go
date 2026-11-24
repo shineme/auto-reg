@@ -540,10 +540,9 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 		}
 		// 取票据失败多为代理节点不响应（i/o timeout / connection reset），
 		// 属于可恢复错误：换出口重试，而不是直接放弃这个邮箱。
-		// "returned no ticket" 也是出口/节点问题：reCAPTCHA 的 challenge 脚本
-		// 没能跑完（节点慢、被墙、Chrome 启动异常），换出口重试有意义。
-		if !isRecoverableNetworkError(err) && !strings.Contains(err.Error(), "no ticket") &&
-			!strings.Contains(err.Error(), "无效票据") {
+		// "did not become ready"（页面没加载出来）、"returned no ticket"
+		// 也是出口/节点问题：换出口重试有意义。
+		if !isRecoverableNetworkError(err) && !isTicketTransientErr(err) {
 			break
 		}
 		if ctx.Err() != nil {

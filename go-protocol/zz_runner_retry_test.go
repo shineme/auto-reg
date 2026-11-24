@@ -60,11 +60,37 @@ func TestIsRecoverableNetworkError(t *testing.T) {
 		{"timeout", errors.New("i/o timeout"), true},
 		{"reset", errors.New("connection reset by peer"), true},
 		{"biz error is not network", errors.New("1200058 Password set but incorrect"), false},
-}
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := isRecoverableNetworkError(tc.err); got != tc.want {
 				t.Fatalf("isRecoverableNetworkError() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestIsTicketTransientErr 确认取票阶段的偶发失败被识别为可重试。
+func TestIsTicketTransientErr(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{
+			name: "page not ready",
+			err:  errors.New("reCAPTCHA Enterprise did not become ready (state=map[grecaptcha:false href:chrome-error://chromewebdata/ ready:complete])"),
+			want: true,
+		},
+		{"no ticket", errors.New("reCAPTCHA Enterprise returned no ticket"), true},
+		{"short ticket", errors.New("票据异常（长度 658，判定为无效票据）"), true},
+		{"real failure", errors.New("Chrome 路径未配置"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isTicketTransientErr(tc.err); got != tc.want {
+				t.Fatalf("isTicketTransientErr() = %v, want %v", got, tc.want)
 			}
 		})
 	}
