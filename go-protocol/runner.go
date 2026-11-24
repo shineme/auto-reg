@@ -1003,6 +1003,16 @@ func (r *ProtocolRunner) dailySignin(ctx context.Context, cfg Config, mm *MiniMa
 	}
 	userID := mm.MCodeUserID(signCtx, access)
 	result, err := mm.CheckinWithToken(signCtx, access, userID)
+	// 签到接口偶发 EOF/timeout：账号已经注册成功，
+	// 只是这一次签到请求没拿到响应。原样重试即可，不该把它记成失败。
+	for retry := 1; retry <= 3 && err != nil && isRecoverableNetworkError(err); retry++ {
+		if signCtx.Err() != nil {
+			break
+		}
+		r.emitLog("info", fmt.Sprintf("[%s] 签到请求网络异常（%v），重试 %d/3", res.Email, err, retry))
+		time.Sleep(2 * time.Second)
+		result, err = mm.CheckinWithToken(signCtx, access, userID)
+	}
 	if err != nil {
 		r.emitLog("error", fmt.Sprintf("[%s] 签到失败: %s", res.Email, err.Error()))
 		res.Signin = "checkin_error"
