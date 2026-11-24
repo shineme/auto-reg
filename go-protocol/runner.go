@@ -598,8 +598,18 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 
 	r.setStage("注册设备", res.Email, workerID)
 	// 始终走 register-device，拿到服务端 deviceIDStr；页面 localStorage 里的硬件信息不能直接当设备 ID。
-	if err := mm.RegisterDevice(ctx); err != nil {
-		res.Error = "注册设备失败: " + err.Error()
+	registerErr := mm.RegisterDevice(ctx)
+	// 网络抖动（EOF / timeout）时请求大概率没送达，原样重试即可。
+	for retry := 1; retry <= 3 && registerErr != nil && isRecoverableNetworkError(registerErr); retry++ {
+		if ctx.Err() != nil {
+			break
+		}
+		r.emitLog("info", fmt.Sprintf("[%s] 注册设备网络异常（%v），重试 %d/3", res.Email, registerErr, retry))
+		time.Sleep(2 * time.Second)
+		registerErr = mm.RegisterDevice(ctx)
+	}
+	if registerErr != nil {
+		res.Error = "注册设备失败: " + registerErr.Error()
 		r.emitLog("error", res.Error)
 		finalizeHotmail("available", res.Error)
 		return res
@@ -607,6 +617,15 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 
 	r.setStage("检查账号状态", res.Email, workerID)
 	code, msg, err := mm.CheckAccount(ctx, res.Email, loginRedirect)
+	// 同样处理预检阶段的网络抖动。
+	for retry := 1; retry <= 3 && err != nil && isRecoverableNetworkError(err); retry++ {
+		if ctx.Err() != nil {
+			break
+		}
+		r.emitLog("info", fmt.Sprintf("[%s] 检查账号网络异常（%v），重试 %d/3", res.Email, err, retry))
+		time.Sleep(2 * time.Second)
+		code, msg, err = mm.CheckAccount(ctx, res.Email, loginRedirect)
+	}
 	if err != nil {
 		res.Error = "检查账号失败: " + err.Error()
 		r.emitLog("error", res.Error)
