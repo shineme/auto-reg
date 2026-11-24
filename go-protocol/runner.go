@@ -450,6 +450,7 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 			ProxyBridge: bridgeAddr,
 			SiteKey:     cfg.RecaptchaSiteKey,
 			ProfileRoot: filepath.Join(cfg.OutputDir, "chrome-profiles"),
+			TimezoneID:  cfg.TimezoneID,
 		}
 	}
 
@@ -581,8 +582,24 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 	}
 	mm.SetTimezone(cfg.TimezoneID)
 	mm.SetCookies(ticketRes.Cookies)
-	if ticketRes.UUID != "" {
+	// 用出票浏览器那条请求里的 uuid：
+	// 同一个 uuid 去 register-device，服务端返回的是同一个 device_id，
+	// 于是设备号、参数、UA、出口全都和出票的浏览器是同一台机器。
+	if ticketRes.Fingerprint.SampleUUID != "" {
+		mm.uuid = ticketRes.Fingerprint.SampleUUID
+	} else if ticketRes.UUID != "" {
 		mm.uuid = ticketRes.UUID
+	}
+	// 把出票浏览器的指纹装到协议客户端上：
+	// 之后所有协议请求（注册设备 / 发码 / 建密 / 授权）都用这套 UA、
+	// Client-Hints、sec-fetch-*、屏幕与硬件参数，
+	// 保证"票据"和"请求"看起来来自同一台真实机器。
+	mm.ApplyBrowserProfile(ticketRes.Fingerprint)
+	if ticketRes.Fingerprint.UserAgent != "" {
+		r.emitLog("info", fmt.Sprintf("[%s] 浏览器指纹: %s", res.Email, ticketRes.Fingerprint.summary()))
+	}
+	if len(ticketRes.Fingerprint.Headers) > 0 {
+		r.emitLog("info", fmt.Sprintf("[%s] 复用浏览器请求头: %s", res.Email, formatHeaderSubset(ticketRes.Fingerprint.Headers)))
 	}
 	cookieNames := make([]string, 0, len(ticketRes.Cookies))
 	for name := range ticketRes.Cookies {
@@ -644,19 +661,31 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 	// 发码前记一下协议侧的出口 IP，和取票浏览器 IP 对比。
 	// 两者不一致时 reCAPTCHA / Akamai 会判 1200063。
 	r.emitLog("info", fmt.Sprintf("[%s] 发码前出口会话=%s", res.Email, accountDialer.SessionKey()))
-	if probeIP := probeExitIP(ctx, mm); probeIP != "" {
+	probeIP := probeExitIP(ctx, mm)
+	if probeIP != "" {
 		r.emitLog("info", fmt.Sprintf("[%s] 发码出口 IP=%s（取票 %s）", res.Email, probeIP, ticketRes.ExitIP))
 	}
-	sendErr := mm.SendCode(ctx, res.Email, ticketRes.Ticket)
+	// 出口 IP 和出票 IP 不一致时，发码一定被判 1200063，
+	// 与其白发一次，不如直接换出口重取票据。
+	ipMismatch := probeIP != "" && ticketRes.ExitIP != "" && probeIP != ticketRes.ExitIP
+	var sendErr error
+	if ipMismatch {
+		r.emitLog("info", fmt.Sprintf("[%s] 发码出口(%s) 与取票出口(%s) 不一致，先换出口重取票据", res.Email, probeIP, ticketRes.ExitIP))
+		sendErr = fmt.Errorf("出口 IP 与取票 IP 不一致")
+	} else {
+		sendErr = mm.SendCode(ctx, res.Email, ticketRes.Ticket)
+	}
 	for attempt := 1; attempt <= 3 && sendErr != nil; attempt++ {
-		needRetry := strings.Contains(sendErr.Error(), "1200063")
+		needRetry := ipMismatch || strings.Contains(sendErr.Error(), "1200063")
 		// 网络瞬断（EOF / timeout / connection reset）：请求可能已经到达 MiniMax，
 		// 只是响应没回来。换出口重发一次即可，不该直接判失败。
 		isNetworkErr := isRecoverableNetworkError(sendErr)
 		if !needRetry && !isNetworkErr {
 			break
 		}
-		if needRetry {
+		if ipMismatch {
+			r.emitLog("info", fmt.Sprintf("[%s] 出口 IP 不一致，换出口重取票据，第 %d/3 次", res.Email, attempt))
+		} else if needRetry {
 			r.emitLog("info", fmt.Sprintf("[%s] 人机验证被拒(1200063)，换出口重取票据，第 %d/3 次", res.Email, attempt))
 		} else {
 			r.emitLog("info", fmt.Sprintf("[%s] 发码请求网络异常（%v），换出口重试，第 %d/3 次", res.Email, sendErr, attempt))
@@ -715,6 +744,16 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 			// 整体替换会话：Akamai cookie（_abck / bm_sz）绑定出口 IP，
 			// 换 IP 后必须连旧的一起丢掉，否则新票据 + 旧 cookie 一定被判无效。
 			mm.ReplaceSession(ticket2.Cookies, ticket2.UUID)
+			// 换浏览器 = 换指纹，必须一起换。
+			mm.ApplyBrowserProfile(ticket2.Fingerprint)
+			// 再确认一次出口是否一致，不一致就别浪费这张票。
+			probeIP = probeExitIP(ctx, mm)
+			ipMismatch = probeIP != "" && ticket2.ExitIP != "" && probeIP != ticket2.ExitIP
+			if ipMismatch {
+				r.emitLog("info", fmt.Sprintf("[%s] 新票据出口(%s) 仍与发码出口(%s) 不一致，继续换", res.Email, ticket2.ExitIP, probeIP))
+				sendErr = fmt.Errorf("出口 IP 与取票 IP 不一致")
+				continue
+			}
 			sendErr = mm.SendCode(ctx, res.Email, ticket2.Ticket)
 			continue
 		}
@@ -843,6 +882,8 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 					break
 				}
 				mm.ReplaceSession(newTicket.Cookies, newTicket.UUID)
+				// 新票据配新浏览器 = 新指纹，一起换。
+				mm.ApplyBrowserProfile(newTicket.Fingerprint)
 				// 验证码已用过一次，重新发一封再取。
 				if sendErr2 := mm.SendCode(ctx, res.Email, newTicket.Ticket); sendErr2 != nil {
 					r.emitLog("info", fmt.Sprintf("[%s] 换码后重发验证码失败: %s", res.Email, sendErr2.Error()))

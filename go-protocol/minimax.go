@@ -42,6 +42,11 @@ type MiniMaxClient struct {
 	timezoneID    string
 	signatureSalt string
 	yySuffix      string
+	// fp / browserHeaders 是出票浏览器的指纹。
+	// 空的话协议请求就退回到"通用 Chrome UA"，跟出票浏览器对不上，
+	// 服务端会判成机器人（1200063）。
+	fp             BrowserFingerprint
+	browserHeaders map[string]string
 }
 
 func NewMiniMaxClient(dialer *ProxyDialer, bridgeAddr, signatureSalt, yySuffix string) *MiniMaxClient {
@@ -100,6 +105,39 @@ func (m *MiniMaxClient) CookieSnapshot() map[string]string {
 
 func (m *MiniMaxClient) SetTimezone(id string) {
 	m.timezoneID = strings.TrimSpace(id)
+}
+
+// ApplyBrowserProfile 把出票浏览器的指纹装到这个协议客户端上。
+//
+// 必须和 AcquireTicket 出来的票据配套使用：
+// 票据是浏览器发的，请求也得长得跟那个浏览器一模一样。
+func (m *MiniMaxClient) ApplyBrowserProfile(fp BrowserFingerprint) {
+	if fp.UserAgent == "" && len(fp.Headers) == 0 {
+		return
+	}
+	m.fp = fp
+	m.browserHeaders = map[string]string{}
+	for k, v := range fp.Headers {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "" || v == "" {
+			continue
+		}
+		m.browserHeaders[lk] = v
+	}
+}
+
+// applyBrowserHeaders 把真实浏览器请求头覆盖到协议请求上。
+//
+// 调用顺序：先设默认头，再让浏览器头覆盖（浏览器头更真实）。
+func (m *MiniMaxClient) applyBrowserHeaders(req *http.Request) {
+	for k, v := range m.browserHeaders {
+		switch k {
+		case "cookie", "content-length", "host", "accept-encoding", "connection",
+			"content-type", "origin", "referer", "sec-fetch-user", "upgrade-insecure-requests":
+			continue
+		}
+		req.Header.Set(k, v)
+	}
 }
 
 func (m *MiniMaxClient) cookieHeader() string {
@@ -162,7 +200,11 @@ func (m *MiniMaxClient) signedRequestOn(ctx context.Context, origin, refererPath
 	unixMs := time.Now().UnixMilli()
 	ts := unixMs / 1000
 	_, offsetSec := time.Now().Zone()
-	tzOffset := -(offsetSec / 60)
+	// timezone_offset 用的是"UTC 偏移秒数（东正西负）"——
+	// 这是站点自己发的口径（实测浏览器请求里 timezone_offset=-21600
+	// 对应 America/Chicago 的 UTC-6），之前写成分钟数，差 60 倍，
+	// 会和浏览器的时区参数对不上。
+	tzOffset := offsetSec
 
 	var payload string
 	if strings.ToUpper(method) == http.MethodPost {
@@ -202,6 +244,8 @@ func (m *MiniMaxClient) signedRequestOn(ctx context.Context, origin, refererPath
 		q.Set("user_id", "0")
 	}
 	q.Set("client", "web")
+	// 指纹参数用出票浏览器的真实值覆盖默认值（屏幕 / 内存 / 核数 / 语言 / 平台 / 时区）。
+	m.fp.applyQuery(q)
 	for k, v := range extraParams {
 		q.Set(k, v)
 	}
@@ -227,11 +271,19 @@ func (m *MiniMaxClient) signedRequestOn(ctx context.Context, origin, refererPath
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 	req.Header.Set("Origin", origin)
-	req.Header.Set("Referer", origin+refererPath)
+	referer := origin + refererPath
+	if strings.TrimSpace(m.fp.Referer) != "" {
+		// 用浏览器真实发请求时的 Referer（含 login_redirect 查询串），
+		// 和出票的那次请求完全一致。
+		referer = m.fp.Referer
+	}
+	req.Header.Set("Referer", referer)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-timestamp", strconv.FormatInt(ts, 10))
 	req.Header.Set("x-signature", xSig)
 	req.Header.Set("yy", yy)
+	// 真实浏览器头覆盖默认 UA / Client-Hints / sec-fetch-*。
+	m.applyBrowserHeaders(req)
 	if ch := m.cookieHeader(); ch != "" {
 		req.Header.Set("Cookie", ch)
 	}
@@ -283,11 +335,16 @@ func (m *MiniMaxClient) plainRequest(ctx context.Context, method, fullOrPath str
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 	req.Header.Set("Origin", minimaxOrigin)
-	req.Header.Set("Referer", minimaxOrigin+"/unified-login")
+	referer := minimaxOrigin + "/unified-login"
+	if strings.TrimSpace(m.fp.Referer) != "" {
+		referer = m.fp.Referer
+	}
+	req.Header.Set("Referer", referer)
 	req.Header.Set("Cache-Control", "no-store")
 	if bodyObj != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	m.applyBrowserHeaders(req)
 	if ch := m.cookieHeader(); ch != "" {
 		req.Header.Set("Cookie", ch)
 	}

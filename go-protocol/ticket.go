@@ -29,6 +29,9 @@ type TicketResult struct {
 	DeviceID string            `json:"deviceId,omitempty"`
 	// ExitIP 是取票浏览器看到的出口 IP，用于排障对比。
 	ExitIP string `json:"exitIp,omitempty"`
+	// Fingerprint 是出票浏览器的真实环境指纹（UA / Client-Hints / 屏幕 / 硬件 / 时区）。
+	// 协议请求必须复用它，否则服务端一眼就能看出"票据是浏览器的、请求是脚本发的"。
+	Fingerprint BrowserFingerprint `json:"fingerprint,omitempty"`
 }
 
 type TicketProvider interface {
@@ -88,6 +91,11 @@ type PureGoCDPTicketProvider struct {
 	ProxyBridge string
 	SiteKey     string
 	ProfileRoot string
+	// TimezoneID 是配置里指定的时区（比如 Asia/Shanghai）。
+	// 必须让浏览器的时区和它一致：
+	// 浏览器是 America/Chicago、协议侧是 Asia/Shanghai，
+	// 这种自相矛盾本身就是异常信号。
+	TimezoneID string
 }
 
 // chromeUserAgent 返回用于 CDP 覆盖的 UA。
@@ -122,6 +130,85 @@ func timezoneID() string {
 		return name
 	}
 	return "Asia/Shanghai"
+}
+
+// chromeVersionFromUA 从 UA 里解析 Chrome 主版本号（"157"）。
+func chromeVersionFromUA(ua string) string {
+	idx := strings.Index(ua, "Chrome/")
+	if idx < 0 {
+	return ""
+	}
+rest := ua[idx+len("Chrome/"):]
+cut := len(rest)
+	for i, c := range rest {
+		if c < '0' || c > '9' {
+			cut = i
+			break
+		}
+	}
+	if cut <= 0 {
+		return ""
+	}
+	return rest[:cut]
+}
+
+// chromeFullVersionFromUA 从 UA 里解析完整版本（"157.0.8103.51"）。
+func chromeFullVersionFromUA(ua string) string {
+	idx := strings.Index(ua, "Chrome/")
+	if idx < 0 {
+		return ""
+	}
+	rest := ua[idx+len("Chrome/"):]
+	cut := len(rest)
+	for i, c := range rest {
+		if c != '.' && (c < '0' || c > '9') {
+			cut = i
+			break
+		}
+	}
+	return rest[:cut]
+}
+
+// userAgentMetadataFor 为被覆盖的 UA 补一份配套的 Client-Hints 元数据。
+//
+// 关键点：Chrome 在「UA 被覆盖但没有 metadata」时，
+// 会把 sec-ch-ua / sec-ch-ua-platform 全部不发出去。
+// 真实 Chrome 每个 HTTPS 请求都带这些头，
+// 不带 = 明显的非浏览器特征。
+func userAgentMetadataFor(version string) map[string]any {
+	major := version
+	if v := chromeVersionFromUA("Chrome/" + version); v != "" {
+		major = v
+	}
+	if major == "" {
+		major = "131"
+	}
+	full := version
+	if full == "" {
+		full = major + ".0.0.0"
+	}
+	brands := []map[string]string{
+		{"brand": "Not_A Brand", "version": "8"},
+		{"brand": "Chromium", "version": major},
+		{"brand": "Google Chrome", "version": major},
+	}
+	fullList := []map[string]string{
+		{"brand": "Not_A Brand", "version": "8.0.0.0"},
+		{"brand": "Chromium", "version": full},
+		{"brand": "Google Chrome", "version": full},
+	}
+	return map[string]any{
+		"brands":          brands,
+		"fullVersionList": fullList,
+		"fullVersion":     full,
+		"platform":        "Windows",
+		"platformVersion": "10.0.0",
+		"architecture":    "x86",
+		"model":           "",
+		"mobile":          false,
+		"bitness":         "",
+		"wow64":           false,
+	}
 }
 
 func freeLocalPort() (int, error) {
@@ -341,23 +428,71 @@ func (c *PureGoCDPTicketProvider) AcquireTicket(ctx context.Context, _ string, u
 		{"Emulation.setDeviceMetricsOverride", map[string]any{
 			"width": 1920, "height": 1080, "deviceScaleFactor": 1, "mobile": false,
 		}},
-		// Linux 上的默认 UA 是 "Mozilla/5.0 (X11; Linux x86_64)"，
-		// 真实用户几乎不会出现 X11 UA，而 reCAPTCHA / Akamai 都在盯着它。
-		// 改成 Windows Chrome 的 UA，让指纹自洽。
-		{"Emulation.setUserAgentOverride", map[string]any{
-			"userAgent":      chromeUserAgent(c.ChromePath),
-			"acceptLanguage": "en-US,en;q=0.9",
-			"platform":       "Win32",
-		}},
-		// 时区要和配置里的 timezoneId 对齐，
-		// 否则「时区是美西、面板配置是 Asia/Shanghai」这种矛盾本身就是异常信号。
-		{"Emulation.setTimezoneOverride", map[string]any{
-			"timezoneId": timezoneID(),
-		}},
 	} {
 		if _, err := cdp.call(ctx, command.method, command.params, sessionID); err != nil {
 			return nil, fmt.Errorf("启用 %s 失败: %w", command.method, err)
 		}
+	}
+
+	// 先读一下浏览器真实的 UA，再决定要不要覆盖。
+	//
+	// 覆盖 UA 是个坑：Chrome 一旦发现 UA 被改写但没给配套的 userAgentMetadata，
+	// 就不再发 sec-ch-ua / sec-ch-ua-platform 这些 Client-Hints。
+	// 真实 Chrome 每个请求都带这些头，不带就是明显破绽。
+	// 所以 Windows 上干脆不覆盖，用真 UA + 真 Client-Hints；
+	// 只有 Linux（默认 X11 UA）才覆盖，而且必须同时给 metadata。
+	realUA := ""
+if uaResp, uerr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
+		"expression":    "navigator.userAgent",
+		"returnByValue": true,
+	}, sessionID); uerr == nil {
+		if v := extractCDPValue(uaResp); v != nil {
+			realUA = strings.TrimSpace(fmt.Sprint(v))
+		}
+	}
+	overrideUA := ""
+	if envUA := strings.TrimSpace(os.Getenv("MINIMAX_CHROME_UA")); envUA != "" {
+		overrideUA = envUA
+} else if runtime.GOOS != "windows" {
+		// Linux 上的默认 UA 是 "Mozilla/5.0 (X11; Linux x86_64)"，
+		// 真实用户几乎不会出现 X11 UA，而 reCAPTCHA / Akamai 都在盯着它。
+		overrideUA = chromeUserAgent(c.ChromePath)
+	}
+	if overrideUA != "" {
+		version := chromeFullVersionFromUA(realUA)
+		if version == "" {
+			version = chromeFullVersionFromUA(overrideUA)
+		}
+		if _, err := cdp.call(ctx, "Emulation.setUserAgentOverride", map[string]any{
+			"userAgent":        overrideUA,
+			"acceptLanguage":   "en-US,en;q=0.9",
+			"platform":         "Win32",
+			"userAgentMetadata": userAgentMetadataFor(version),
+		}, sessionID); err != nil {
+			return nil, fmt.Errorf("覆盖 User-Agent 失败: %w", err)
+		}
+	}
+
+	// 时区要和配置里的 timezoneId 对齐，
+	// 否则「时区是美西、面板配置是 Asia/Shanghai」这种矛盾本身就是异常信号。
+	tz := strings.TrimSpace(c.TimezoneID)
+	if tz == "" {
+		tz = timezoneID()
+	}
+	if _, err := cdp.call(ctx, "Emulation.setTimezoneOverride", map[string]any{
+		"timezoneId": tz,
+	}, sessionID); err != nil {
+		return nil, fmt.Errorf("设置时区失败: %w", err)
+	}
+
+	// 必须在页面脚本执行前挂钩 postMessage：
+	// 登录页会把自己的 Init 配置（屏幕尺寸 sh/sw、像素比 dpm 等）
+	// 发出来，那是站点采信的那一组环境参数，
+	// 协议侧的 query 参数要和它一模一样。
+	if _, err := cdp.call(ctx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+		"source": postMessageHookJS,
+	}, sessionID); err != nil {
+		return nil, fmt.Errorf("注入 postMessage 钩子失败: %w", err)
 	}
 	if _, err := cdp.call(ctx, "Page.navigate", map[string]any{
 		"url": prewarmURL,
@@ -505,6 +640,55 @@ func (c *PureGoCDPTicketProvider) AcquireTicket(ctx context.Context, _ string, u
 
 	uuid, _ := execMap["uuid"].(string)
 	deviceID, _ := execMap["deviceId"].(string)
+
+	// ---- 采集出票浏览器的真实指纹 ----
+	//
+	// 这一步是"纯协议"能过的关键：
+	// reCAPTCHA 出的票里带着这个浏览器的指纹信息，
+	// 协议请求必须带着同一套指纹（UA / Client-Hints / sec-fetch / 屏幕 / 硬件 / 时区），
+	// 服务端才会认为"票据和请求来自同一台机器"。
+	fp := BrowserFingerprint{}
+	if fpResp, ferr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
+		"expression":    fingerprintJS,
+		"returnByValue": true,
+		"awaitPromise":  false,
+		"userGesture":   true,
+	}, sessionID); ferr == nil {
+		if v := extractCDPValue(fpResp); v != nil {
+			if s, ok := v.(string); ok {
+				fp = parseFingerprintJS(s)
+			}
+		}
+	}
+	// 真实请求头：优先取页面自己发 MiniMax API 请求时用的那套。
+	hdrs, referer, sampleURL := browserHeadersFromEvents(cdp.snapshotEvents())
+	if len(hdrs) > 0 {
+		fp.Headers = hdrs
+		if referer != "" {
+			fp.Referer = referer
+		}
+	}
+	if sampleURL != "" {
+		fp.SampleURL = sampleURL
+		fp.SampleQuery, fp.SampleUUID = parseSampleQuery(sampleURL)
+	}
+	// 兜底：页面没有发过同源 XHR 时，至少把 UA / 语言补齐。
+	if fp.Headers == nil {
+		fp.Headers = map[string]string{}
+	}
+	if fp.UserAgent != "" {
+		fp.Headers["user-agent"] = fp.UserAgent
+	}
+	if fp.AcceptLanguage != "" {
+		fp.Headers["accept-language"] = fp.AcceptLanguage
+	}
+	if _, ok := fp.Headers["sec-fetch-dest"]; !ok {
+		// 我们发的是同源 XHR，按 Chrome 的规则填。
+		fp.Headers["sec-fetch-dest"] = "empty"
+		fp.Headers["sec-fetch-mode"] = "cors"
+		fp.Headers["sec-fetch-site"] = "same-origin"
+	}
+
 	// 取一下浏览器侧的出口 IP，用来和发码请求的出口 IP 对比。
 	exitIP := ""
 	if ipResp, ierr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
@@ -523,11 +707,12 @@ func (c *PureGoCDPTicketProvider) AcquireTicket(ctx context.Context, _ string, u
 		}
 	}
 	return &TicketResult{
-		Ticket:   ticket,
-		Cookies:  cookies,
-		UUID:     uuid,
-		DeviceID: deviceID,
-		ExitIP:   exitIP,
+		Ticket:     ticket,
+		Cookies:    cookies,
+		UUID:       uuid,
+		DeviceID:   deviceID,
+		ExitIP:     exitIP,
+		Fingerprint: fp,
 	}, nil
 }
 
@@ -535,11 +720,41 @@ type cdpSession struct {
 	conn *websocket.Conn
 	mu   sync.Mutex
 	seq  int
+	// events 收集 CDP 推送的事件（Network.requestWillBeSent 等）。
+	// 取票结束后要从这里把浏览器真实请求头抠出来，复用到协议请求上。
+	evMu   sync.Mutex
+	events []cdpEvent
+}
+
+// cdpEvent 是一条 CDP 推送事件。
+type cdpEvent struct {
+	Method string
+	Params map[string]any
 }
 
 type cdpSessionContext struct {
 	session *cdpSession
 	id      string
+}
+
+// appendEvent 记录一条事件（带上限，避免长时间 execute 撑爆内存）。
+func (s *cdpSession) appendEvent(method string, params map[string]any) {
+	s.evMu.Lock()
+	defer s.evMu.Unlock()
+	const maxEvents = 4000
+	if len(s.events) >= maxEvents {
+		s.events = s.events[len(s.events)-maxEvents/2:]
+	}
+	s.events = append(s.events, cdpEvent{Method: method, Params: params})
+}
+
+// snapshotEvents 返回已收集的事件副本。
+func (s *cdpSession) snapshotEvents() []cdpEvent {
+	s.evMu.Lock()
+	defer s.evMu.Unlock()
+	out := make([]cdpEvent, len(s.events))
+	copy(out, s.events)
+	return out
 }
 
 func (s *cdpSession) call(ctx context.Context, method string, params any, sessionID ...string) (map[string]any, error) {
@@ -583,12 +798,19 @@ func (s *cdpSession) call(ctx context.Context, method string, params any, sessio
 		}
 		var msg struct {
 			ID     int            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
 			Result map[string]any `json:"result"`
 			Error  *struct {
 				Message string `json:"message"`
 			} `json:"error"`
 		}
 		if json.Unmarshal(data, &msg) != nil {
+			continue
+		}
+		// ID 为空 = 服务端推送的事件，不是我们发出去的命令的回包。
+		if msg.ID == 0 && msg.Method != "" {
+			s.appendEvent(msg.Method, msg.Params)
 			continue
 		}
 		if msg.ID != id {

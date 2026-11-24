@@ -818,6 +818,10 @@ func (p *ProxyDialer) HTTPClient(timeout time.Duration) *http.Client {
 		DialContext:           p.DialContext,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: timeout,
+		// 只要设置了 DialContext，Go 默认会把 HTTP/2 关掉，
+		// 协议请求就变成 HTTP/1.1 —— 而真实浏览器（也就是出票的那个 Chrome）
+		// 走的是 HTTP/2。协议版本本身就是一个指纹特征，这里对齐。
+		ForceAttemptHTTP2: true,
 	}
 	return &http.Client{Transport: tr, Timeout: timeout}
 }
@@ -836,6 +840,7 @@ func (p *ProxyDialer) HTTPClientViaBridge(bridgeURL string, timeout time.Duratio
 		Proxy:                 http.ProxyURL(proxyURL),
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: timeout,
+		ForceAttemptHTTP2:     true,
 	}
 	return &http.Client{Transport: tr, Timeout: timeout}
 }
