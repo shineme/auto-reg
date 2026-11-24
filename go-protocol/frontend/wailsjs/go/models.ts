@@ -128,6 +128,7 @@ export namespace main {
 	    proxyLocalPorts: string;
 	    ticketMode: string;
 	    externalTicketUrl: string;
+	    ticketWarmProfile: boolean;
 	    count: number;
 	    workers: number;
 	    platformMode: string;
@@ -193,6 +194,7 @@ export namespace main {
 	        this.proxyLocalPorts = source["proxyLocalPorts"];
 	        this.ticketMode = source["ticketMode"];
 	        this.externalTicketUrl = source["externalTicketUrl"];
+	        this.ticketWarmProfile = source["ticketWarmProfile"];
 	        this.count = source["count"];
 	        this.workers = source["workers"];
 	        this.platformMode = source["platformMode"];
