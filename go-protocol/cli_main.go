@@ -11,6 +11,7 @@ import (
 // cliMain 是纯命令行入口（不含 Wails GUI），用于 VPS 上跑批量/测试。
 func main() {
 	testOne := flag.Bool("test-one", false, "run 1 account test")
+	dumpTicket := flag.Bool("dump-ticket", false, "only acquire one recaptcha ticket and dump it (no panel, no pool)")
 	batch := flag.Bool("batch", false, "run batch in CLI mode")
 	count := flag.Int("count", 0, "batch target success count")
 	workers := flag.Int("workers", 0, "batch parallel workers")
@@ -120,6 +121,8 @@ func main() {
 		runCLIBatch(*count, *workers)
 	case *testOne:
 		runCLITestOne()
+	case *dumpTicket:
+		runCLIDumpTicket()
 	case *tsCheck:
 		runCLITurnstileCheck(*cursorProxy)
 	default:

@@ -221,6 +221,7 @@ func freeLocalPort() (int, error) {
 }
 
 func (c *PureGoCDPTicketProvider) AcquireTicket(ctx context.Context, _ string, userCode string, targetURL string) (*TicketResult, error) {
+	tStart := time.Now()
 	if strings.TrimSpace(c.ChromePath) == "" {
 		return nil, errors.New("Chrome 路径未配置")
 	}
@@ -282,6 +283,16 @@ func (c *PureGoCDPTicketProvider) AcquireTicket(ctx context.Context, _ string, u
 		"--no-pings",
 		"--window-position=-32000,-32000",
 		"--window-size=1920,1080",
+	}
+	// 排障用：关掉站点隔离，让 reCAPTCHA 的 anchor iframe 不再是独立进程（OOPIF）。
+	// 这样 iframe 内部发出的 /clr 请求会落在同一个 CDP 会话里，
+	// 我们才能抓到它的 protobuf 请求体，和纯协议（VM）版本做逐字段对比。
+	if strings.TrimSpace(os.Getenv("MINIMAX_CHROME_NO_ISOLATION")) != "" {
+		for i, a := range args {
+			if a == "--disable-features=Translate" {
+				args[i] = "--disable-features=Translate,IsolateOrigins,site-per-process"
+			}
+		}
 	}
 	if runtime.GOOS != "windows" {
 		// Linux 下 root 运行 Chrome 必须关闭沙箱
@@ -459,9 +470,11 @@ if uaResp, uerr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
 		overrideUA = chromeUserAgent(c.ChromePath)
 	}
 	if overrideUA != "" {
-		version := chromeFullVersionFromUA(realUA)
+		// Client-Hints 的版本号必须和 UA 里的版本一致，
+		// 否则会出现「UA 说 131、sec-ch-ua 说 157」这种自相矛盾。
+		version := chromeFullVersionFromUA(overrideUA)
 		if version == "" {
-			version = chromeFullVersionFromUA(overrideUA)
+			version = chromeFullVersionFromUA(realUA)
 		}
 		if _, err := cdp.call(ctx, "Emulation.setUserAgentOverride", map[string]any{
 			"userAgent":        overrideUA,
@@ -494,11 +507,30 @@ if uaResp, uerr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
 	}, sessionID); err != nil {
 		return nil, fmt.Errorf("注入 postMessage 钩子失败: %w", err)
 	}
+	// BotGuard 采集追踪（排障用）：
+	// 在页面和所有 iframe 脚本执行前挂钩 navigator / screen / canvas /
+	// WebGL / AudioContext 的 getter，把「引擎到底读了哪些属性、
+	// 读到的值是什么」记录到 window.__bgTrace。
+	// 用来定位纯协议（VM）版本和真实浏览器之间的指纹差异。
+	if traceJS := strings.TrimSpace(os.Getenv("MINIMAX_BG_TRACE_JS")); traceJS != "" {
+		if raw, rerr := os.ReadFile(traceJS); rerr == nil {
+			if _, err := cdp.call(ctx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+				"source": string(raw),
+			}, sessionID); err != nil {
+				fmt.Printf("[trace] 注入追踪器失败: %v\n", err)
+			} else {
+				fmt.Printf("[trace] 已注入追踪器: %s\n", traceJS)
+			}
+		} else {
+			fmt.Printf("[trace] 读不到追踪器文件 %s: %v\n", traceJS, rerr)
+		}
+	}
 	if _, err := cdp.call(ctx, "Page.navigate", map[string]any{
 		"url": prewarmURL,
 	}, sessionID); err != nil {
 		return nil, fmt.Errorf("打开 reCAPTCHA 预热页失败: %w", err)
 	}
+	tNav := time.Now()
 
 	ready := false
 	injected := false
@@ -513,6 +545,7 @@ if uaResp, uerr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
 		return true;
 	})()`, url.QueryEscape(c.SiteKey))
 	var lastState any
+	injectedAt := time.Time{}
 	for i := 0; i < 240; i++ {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -540,17 +573,30 @@ if uaResp, uerr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
 		if m, ok := lastState.(map[string]any); ok {
 			gr, _ := m["grecaptcha"].(bool)
 			rs, _ := m["ready"].(string)
+			href := fmt.Sprint(m["href"])
+			// 出口 IP 被墙 / 站点不可达时，Chrome 会落到 chrome-error://。
+			// 以前这里会一直空转到 120 秒超时，一个坏出口白白浪费两分钟。
+			// 现在立刻失败，交给上层换出口重试。
+			if strings.HasPrefix(href, "chrome-error://") {
+				return nil, fmt.Errorf("页面加载失败（出口 IP 不可达/被墙）")
+			}
 			if !gr && !injected && rs != "" && rs != "loading" {
 				if _, ierr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
 					"expression":    injectExpr,
 					"returnByValue": true,
 				}, sessionID); ierr == nil {
 					injected = true
+					injectedAt = time.Now()
 				}
 			}
 			if gr && strings.Contains(fmt.Sprint(m["href"]), "account.minimax.io") {
 				ready = true
 				break
+			}
+			// 已经注入 enterprise.js 很久了还是没出现 grecaptcha，
+			// 说明 Google 的脚本根本拉不下来（出口被限），再等也没意义。
+			if injected && !injectedAt.IsZero() && time.Since(injectedAt) > 35*time.Second {
+				return nil, fmt.Errorf("enterprise.js 未加载成功（出口 IP 可能被 Google 限流）")
 			}
 		}
 		time.Sleep(500 * time.Millisecond)
@@ -558,6 +604,7 @@ if uaResp, uerr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
 	if !ready {
 		return nil, fmt.Errorf("reCAPTCHA Enterprise did not become ready (state=%v)", lastState)
 	}
+	tReady := time.Now()
 	// Give Akamai sensor a short window to mint _abck/bm_sz before we execute captcha.
 	select {
 	case <-ctx.Done():
@@ -586,6 +633,11 @@ if uaResp, uerr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
 		"awaitPromise":  true,
 		"userGesture":   true,
 	}, sessionID)
+	tExec := time.Now()
+	if strings.TrimSpace(os.Getenv("MINIMAX_DEBUG_NET")) != "" {
+		fmt.Printf("[timing] chrome启动+连接=%v 导航返回=%v 等grecaptcha=%v execute=%v\n",
+			tNav.Sub(tStart), tNav.Sub(tStart), tReady.Sub(tNav), tExec.Sub(tReady))
+	}
 	if execErr != nil {
 		_ = conn.Close()
 		reconn, _, derr := websocket.DefaultDialer.DialContext(ctx, browserWS, nil)
@@ -641,6 +693,62 @@ if uaResp, uerr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
 	uuid, _ := execMap["uuid"].(string)
 	deviceID, _ := execMap["deviceId"].(string)
 
+	// BotGuard 采集清单导出（排障用）。
+	// window.__bgTrace 只在主页面 realm 里，anchor iframe 是独立 realm，
+	// 所以两份都要取（iframe 的通过 frames 遍历）。
+	if strings.TrimSpace(os.Getenv("MINIMAX_BG_TRACE_JS")) != "" {
+		if tr, terr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
+			"expression": `(function(){
+				var all = [];
+				try { all = all.concat(window.__bgTrace || []); } catch(e) {}
+				try {
+					var fr = window.frames;
+					for (var i = 0; i < fr.length; i++) {
+						try {
+							var t = fr[i].__bgTrace || [];
+							all.push('--- frame[' + i + '] ' + (fr[i].location && fr[i].location.href || '').slice(0,90) + ' ---');
+							all = all.concat(t);
+						} catch(e) {}
+					}
+				} catch(e) {}
+				// 音频波形单独导出（太长，不能塞进 __bgTrace 的字符串截断里）。
+				try { all.push('__bgAudio=' + JSON.stringify(window.__bgAudio || [])); } catch(e) {}
+				try { all.push('__bgAudioFull=' + JSON.stringify(window.__bgAudioFull || {})); } catch(e) {}
+				try {
+					var fr2 = window.frames;
+					for (var j = 0; j < fr2.length; j++) {
+						try {
+							var af = fr2[j].__bgAudioFull;
+							if (af && Object.keys(af).length) {
+								all.push('__bgAudioFrame' + j + '=' + JSON.stringify(af));
+							}
+						} catch(e) {}
+					}
+				} catch(e) {}
+				return JSON.stringify(all);
+			})()`,
+			"returnByValue": true,
+		}, sessionID); terr == nil {
+			if raw, ok := tr["result"].(map[string]any); ok {
+				if v, ok := raw["value"].(string); ok && v != "" {
+					var lines []string
+					if json.Unmarshal([]byte(v), &lines) == nil {
+						outPath := strings.TrimSpace(os.Getenv("MINIMAX_BG_TRACE_OUT"))
+						if outPath == "" {
+							outPath = filepath.Join(c.ProfileRoot, "bg-trace.json")
+						}
+						if raw2, merr := json.MarshalIndent(lines, "", " "); merr == nil {
+							_ = os.WriteFile(outPath, raw2, 0o644)
+							fmt.Printf("[trace] 已导出 %d 条采集记录 -> %s\n", len(lines), outPath)
+						}
+					}
+				}
+			}
+		} else {
+			fmt.Printf("[trace] 读取 __bgTrace 失败: %v\n", terr)
+		}
+	}
+
 	// ---- 采集出票浏览器的真实指纹 ----
 	//
 	// 这一步是"纯协议"能过的关键：
@@ -671,6 +779,54 @@ if uaResp, uerr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
 	if sampleURL != "" {
 		fp.SampleURL = sampleURL
 		fp.SampleQuery, fp.SampleUUID = parseSampleQuery(sampleURL)
+	}
+	// 排障用：把浏览器实际请求过的 Google 端点打出来，
+	// 用来和纯协议版本对齐（/clr 还是 /enterprise/clr、字段顺序等）。
+	if strings.TrimSpace(os.Getenv("MINIMAX_DEBUG_NET")) != "" {
+		for _, ev := range cdp.snapshotEvents() {
+			if ev.Method != "Network.requestWillBeSent" {
+				continue
+			}
+			req, _ := ev.Params["request"].(map[string]any)
+			if req == nil {
+				continue
+			}
+			u, _ := req["url"].(string)
+			method, _ := req["method"].(string)
+			typ, _ := ev.Params["type"].(string)
+			if u == "" {
+				continue
+			}
+			if strings.Contains(u, "google.com") || strings.Contains(u, "gstatic.com") {
+				fmt.Printf("[net] %s %s (%s)\n", method, u, typ)
+			}
+			// 把 reCAPTCHA 真正出票那次请求（/clr 或 /reload）的请求体落盘，
+		// 用来和纯协议版本逐字节对比。
+			if !strings.Contains(u, "/clr") && !strings.Contains(u, "/reload") {
+				continue
+			}
+			reqID, _ := ev.Params["requestId"].(string)
+			body := ""
+			if pd, ok := req["postData"].(string); ok {
+				body = pd
+			}
+			if body == "" && reqID != "" {
+				if gp, gerr := cdp.call(ctx, "Network.getRequestPostData", map[string]any{"requestId": reqID}, sessionID); gerr == nil {
+					if b, ok := gp["postData"].(string); ok {
+						body = b
+					}
+				}
+			}
+			dumpDir := strings.TrimSpace(os.Getenv("MINIMAX_FP_DUMP"))
+			if dumpDir == "" {
+				dumpDir = filepath.Join(c.ProfileRoot, "ticket-dump")
+			}
+			if err := os.MkdirAll(dumpDir, 0o755); err == nil {
+				fname := fmt.Sprintf("clr-body-%d.bin", time.Now().UnixNano())
+				_ = os.WriteFile(filepath.Join(dumpDir, fname), []byte(body), 0o644)
+				fmt.Printf("[net] %s %s body=%dB -> %s\n", method, u, len(body), fname)
+			}
+		}
 	}
 	// 兜底：页面没有发过同源 XHR 时，至少把 UA / 语言补齐。
 	if fp.Headers == nil {
@@ -706,14 +862,26 @@ if uaResp, uerr := cdp.call(ctx, "Runtime.evaluate", map[string]any{
 			exitIP = strings.TrimSpace(fmt.Sprint(v))
 		}
 	}
-	return &TicketResult{
+	res := &TicketResult{
 		Ticket:     ticket,
 		Cookies:    cookies,
 		UUID:       uuid,
 		DeviceID:   deviceID,
 		ExitIP:     exitIP,
 		Fingerprint: fp,
-	}, nil
+	}
+	// 排障用：把这次出票的「票据 + 完整 cookie 罐 + 请求头 + 指纹」落盘，
+	// 方便和纯协议（VM 出票）版本做对照实验：
+	//   到底是票不行，还是会话（cookie / 请求头）不行。
+	if dir := strings.TrimSpace(os.Getenv("MINIMAX_FP_DUMP")); dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err == nil {
+			name := fmt.Sprintf("ticket-%d-%d.json", time.Now().UnixNano(), port)
+			if raw, merr := json.MarshalIndent(res, "", "  "); merr == nil {
+				_ = os.WriteFile(filepath.Join(dir, name), raw, 0o644)
+			}
+		}
+	}
+	return res, nil
 }
 
 type cdpSession struct {

@@ -231,6 +231,11 @@ func (cfg *Config) applyDefaults() {
 	if strings.TrimSpace(cfg.HotmailPool) == "" {
 		cfg.HotmailPool = filepath.Join(cfg.OutputDir, "hotmail-pool.json")
 	}
+	// MINIMAX_HOTMAIL_POOL 覆盖号池文件。
+	// 调试 / 并行实验时用独立号池，避免和正在跑的批量互相覆盖号池文件。
+	if v := strings.TrimSpace(os.Getenv("MINIMAX_HOTMAIL_POOL")); v != "" {
+		cfg.HotmailPool = v
+	}
 	if cfg.HotmailPreflightWorkers <= 0 {
 		cfg.HotmailPreflightWorkers = d.HotmailPreflightWorkers
 	}

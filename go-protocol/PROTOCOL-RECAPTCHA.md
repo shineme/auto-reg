@@ -159,3 +159,67 @@ C. 保留本地 Chrome 只做取票（现状）：单账号 ~100 秒，
 - action 必须是 "send_code"。
 - 预热页必须是 unified-login?login_redirect=<encoded /oauth-authorize?user_code=CODE>。
 - MiniMax 判 1200063 = 单次发码被拒，不代表邮箱域名被封。
+
+## 2026-11-24 补充：1200063 的真正根因 = 出口 IP 地区（不是指纹）
+
+### 实测对照
+
+| 出口 | 取票 IP | MiniMax 发码 |
+|---|---|---|
+| zooproxy `region-Rand`（实际落到德国） | 177.52.82.240 / 187.103.198.156 / 186.85.240.138 | **1200063 全拒** |
+| zooproxy `region-JP`（东京 KDDI / NTT） | 180.9.163.38 / 202.216.147.2 / 154.83.135.45 | **code=0 成功** |
+
+切到 `region-JP` 后连续多次尝试 **0 次 1200063**，注册 + 落库 + 签到全部走通。
+=> 之前「指纹不够真」的判断是错的：**指纹已经对齐**（UA / Client-Hints / 时区 / h2 /
+屏幕 / 硬件 / uuid），真正被拒的是**出口 IP 的信誉与地区**。
+
+配置：`proxyUrl` 改成
+`socks5://5v8rrjwzio51283-region-JP-sid-xxx-t-15:jjxqd63c@us-eu.zooproxy.com:5000`
+
+### 出口漂移
+
+zooproxy 同一个 sid 也会给不同 IP（例：41.242.160.5 vs 41.242.161.5），
+票据 IP 与发码 IP 不一致必被拒。代码已有「换出口重取票据」重试（3 次），
+更稳的做法是取票后立刻用同一 sid 发码，把中间设备注册的耗时压到最短。
+
+## BotGuard 到底读了哪些东西（真实浏览器实测，`recaptcha-vm/bg-trace.js`）
+
+用 `MINIMAX_BG_TRACE_JS` 在页面脚本执行前挂钩 getter，实测 86 个属性：
+
+| 类别 | 关键项 |
+|---|---|
+| navigator (456 次) | userAgent / webdriver=false / hardwareConcurrency=20 / deviceMemory=32 / maxTouchPoints=0 / platform=Win32 / vendor=Google Inc. / productSub=20030107 / appCodeName=Mozilla / javaEnabled / doNotTrack=null / cookieEnabled / onLine / language=zh-CN / languages=[zh-CN,zh] / **plugins.length=5** / **mimeTypes.length=2** / userAgentData / permissions / connection(effectiveType=3g,rtt=450,downlink=1.4) / storage / credentials / mediaDevices / serviceWorker / bluetooth / scheduling / sendBeacon |
+| screen (72) | 3440x1440 / availHeight=1440 / colorDepth=24 |
+| window (1499) | innerWidth=1920 / innerHeight=1080 / outerWidth=1920 / outerHeight=1080 / dpr=1 / scrollX/Y / crossOriginIsolated=false / origin / performance(418) / localStorage(112) / sessionStorage(108) / history(70) / crypto(48) |
+| **canvas 字体指纹** | 依次设 10 个字体后 `measureText('mmmmmmmmmllllliii')`：`72px serif` 等 9 个字体 → w=823.1038208007812, ascent=58；`72px "Lucida Console", serif` → w=737.5078125, ascent=56 |
+| WebGL | `WEBGL_debug_renderer_info` → 37445=`Google Inc. (Intel)`、37446=`ANGLE (Intel, Intel(R) Arc(TM) A770 Graphics ... D3D11)`、扩展数=35 |
+| AudioContext | OfflineAudioContext 44100 点波形 → 自算 hash = **-1321315212** |
+| dom / env / perf | createElement('iframe')x2、createElement('canvas')x4、Error.prepareStackTrace=undefined、performance.now() 1000+ 次（时序检测） |
+
+=> 打分主要看：**canvas 字体宽度 + WebGL renderer + AudioContext 哈希 + 屏幕/硬件参数 + 时序**。
+
+## 纯协议（jsdom VM）出票实验：结论是不通
+
+`recaptcha-vm/live-v3-ent.mjs`（本次修好的版本）：
+
+已修好的环境问题：
+
+1. **anchor iframe realm 之前完全没打补丁** —— 引擎自建的 iframe 是全新 realm，
+   `TextEncoder is not defined` 让引擎直接死掉，只能产出 2062B 种子。
+   现在 `prepRealm()` 会给 anchor realm 补齐 TextEncoder / MessageChannel / 指纹 / Worker / fetch。
+2. **canvas 拿不到上下文** —— jsdom 与 js-env-patcher 各有一套 HTMLCanvasElement 原型，
+   只 patch prototype 会漏。改成直接拦截 `document.createElement('canvas')`，
+   给元素挂 own-property `getContext` / `toDataURL`。
+   修完后 measureText = **823.1038208007812/58**，与真实 Chrome 完全一致。
+3. **worker realm 指纹与页面不一致** —— worker 里是 12 核 / 16GB / en-US，
+   页面是 20 核 / 32GB / zh-CN，BotGuard 一比对就是伪造环境。
+   现在 worker 的 navigator（含 plugins 5 / mimeTypes 2 / userAgentData / connection）
+   与页面完全对齐。
+
+但端到端仍然是 **1200063**（ticket 长度 2446，真实 Chrome 是 2468~2532）。
+原因：BotGuard 的 worker 侧还有一个 jsdom 无法复现的信号（真实浏览器的执行时序 /
+渲染痕迹），正好对应 Recaptcha-VM README 的结论：
+**VM 分数上限 0.2~0.3（等于新鲜无痕浏览器档），MiniMax 阈值 >= 0.5**。
+
+=> **出票这一步目前只能真浏览器**；其余（预热 / 注册设备 / 发码 / 登录 / 授权 / 落库 / 签到）
+已全部纯协议。想再快只能从「复用 Chrome 会话 + 并发」下手，而不是继续补 jsdom 环境。

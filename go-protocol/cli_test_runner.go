@@ -260,6 +260,49 @@ func runCLITestOne() {
 	}
 }
 
+// runCLIDumpTicket 只做「取票」这一件事，不碰面板、不占号池。
+// 用来和纯协议（jsdom VM）出票做对照实验：
+// 到底是票据本身不行，还是会话（cookie / 请求头）不行。
+func runCLIDumpTicket() {
+	cfg := loadCLIConfig()
+	cfg.applyDefaults()
+	dialer, err := NewProxyDialer(cfg.ProxyURL)
+	if err != nil {
+		log.Fatalf("代理初始化失败: %v", err)
+	}
+	bridge, bridgeAddr, err := StartLocalHTTPBridgeWithDialer(dialer)
+	if err != nil {
+		log.Fatalf("代理桥启动失败: %v", err)
+	}
+	defer bridge.Close()
+	fmt.Printf("[dump] 出口会话=%s 代理桥=%s\n", dialer.SessionKey(), bridgeAddr)
+	tp := &PureGoCDPTicketProvider{
+		ChromePath:  cfg.ChromePath,
+		ProxyBridge: bridgeAddr,
+		SiteKey:     cfg.RecaptchaSiteKey,
+		ProfileRoot: filepath.Join(cfg.OutputDir, "chrome-profiles"),
+		TimezoneID:  cfg.TimezoneID,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	defer cancel()
+	res, err := tp.AcquireTicket(ctx, "", "DUMPTEST", "")
+	if err != nil {
+		log.Fatalf("取票失败: %v", err)
+	}
+	fmt.Printf("[dump] 票据长度=%d 出口=%s cookie数=%d\n", len(res.Ticket), res.ExitIP, len(res.Cookies))
+	outDir := strings.TrimSpace(os.Getenv("MINIMAX_FP_DUMP"))
+	if outDir == "" {
+		outDir = filepath.Join(cfg.OutputDir, "ticket-dump")
+	}
+	if err := os.MkdirAll(outDir, 0o755); err == nil {
+		path := filepath.Join(outDir, "ticket.json")
+		if raw, merr := json.MarshalIndent(res, "", "  "); merr == nil {
+			_ = os.WriteFile(path, raw, 0o644)
+			fmt.Println("[dump] 已写入", path)
+		}
+	}
+}
+
 func runCLIBatch(count int, workers int) {
 	cfg := loadCLIConfig()
 	if n, err := RecycleReserved(cfg.HotmailPool); err == nil && n > 0 {

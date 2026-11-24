@@ -595,8 +595,24 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 	// Client-Hints、sec-fetch-*、屏幕与硬件参数，
 	// 保证"票据"和"请求"看起来来自同一台真实机器。
 	mm.ApplyBrowserProfile(ticketRes.Fingerprint)
+	// 排障开关：只带协议预热拿到的 cookie，不带浏览器里的 _abck。
+	// 用来判断 1200063 到底是「票不行」还是「Akamai cookie 不行」。
+	if strings.TrimSpace(os.Getenv("MINIMAX_DROP_BROWSER_COOKIES")) != "" {
+		mm.SetCookies(map[string]string{})
+		r.emitLog("info", fmt.Sprintf("[%s] 已丢弃浏览器 cookie（排障模式）", res.Email))
+	}
 	if ticketRes.Fingerprint.UserAgent != "" {
 		r.emitLog("info", fmt.Sprintf("[%s] 浏览器指纹: %s", res.Email, ticketRes.Fingerprint.summary()))
+	}
+	// 需要逐号核对指纹时，打开 MINIMAX_FP_DUMP=1，
+	// 每个账号的完整指纹（头 / 参数 / 屏幕 / 硬件）会存到 artifacts/fingerprints/。
+	if strings.TrimSpace(os.Getenv("MINIMAX_FP_DUMP")) != "" {
+		if raw, merr := json.MarshalIndent(ticketRes.Fingerprint, "", "  "); merr == nil {
+			dir := filepath.Join(cfg.OutputDir, "fingerprints")
+			_ = os.MkdirAll(dir, 0o755)
+			name := strings.NewReplacer("@", "_at_", ":", "_", "/", "_", "\\", "_").Replace(res.Email)
+			_ = os.WriteFile(filepath.Join(dir, name+".json"), raw, 0o600)
+		}
 	}
 	if len(ticketRes.Fingerprint.Headers) > 0 {
 		r.emitLog("info", fmt.Sprintf("[%s] 复用浏览器请求头: %s", res.Email, formatHeaderSubset(ticketRes.Fingerprint.Headers)))
