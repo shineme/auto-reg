@@ -313,6 +313,11 @@ func (p *PanelClient) WaitForBinding(ctx context.Context, signInID string, befor
 	}
 	deadline := time.Now().Add(timeout)
 	var latest *SignInPollResp
+	// 诊断用：记录最后一次看到的 signin 状态，超时时能直接看出面板卡在哪一步
+	// （pending / error / expired 还是压根没这条记录）。
+	lastState := ""
+	lastErrMsg := ""
+	listCount := 0
 	for time.Now().Before(deadline) {
 		if err := ctx.Err(); err != nil {
 			return nil, "", err
@@ -328,6 +333,8 @@ func (p *PanelClient) WaitForBinding(ctx context.Context, signInID string, befor
 				var out SignInPollResp
 				if json.Unmarshal(body, &out) == nil {
 					latest = &out
+					lastState = out.State
+					lastErrMsg = out.Error
 					if out.State == "error" || out.State == "expired" || out.State == "failed" {
 						return &out, "", fmt.Errorf("面板 sign-in 终态异常: %s (%s)", out.State, out.Error)
 					}
@@ -339,6 +346,7 @@ func (p *PanelClient) WaitForBinding(ctx context.Context, signInID string, befor
 		}
 		users, err := p.ListMiniMaxUsers(ctx)
 		if err == nil {
+			listCount = len(users)
 			for _, user := range users {
 				if _, known := before[user]; known {
 					continue
@@ -363,5 +371,6 @@ func (p *PanelClient) WaitForBinding(ctx context.Context, signInID string, befor
 	if latest != nil && latest.State == "done" && latest.User != "" {
 		return latest, latest.User, nil
 	}
-	return latest, "", fmt.Errorf("轮询 /api/signin/%s 超时", signInID)
+	return latest, "", fmt.Errorf("轮询 /api/signin/%s 超时（最后状态=%q err=%q 面板账号数=%d 等待=%s）",
+		signInID, lastState, lastErrMsg, listCount, timeout)
 }

@@ -110,7 +110,9 @@ func DefaultConfig() Config {
 		HotmailPool:             filepath.Join(workspace, "artifacts", "go-protocol", "hotmail-pool.json"),
 		HotmailPreflightWorkers: 8,
 		ProxyURL:                "",
-		ProxyDirectHosts:        []string{"localhost", "127.0.0.1", "::1", "web.open-traffic.com"},
+		// 面板自身走直连：住宅代理节点访问 panel 域名经常被对端网关判 502，
+		// 而面板只需要「能连上」，不需要和注册流量同出口。
+		ProxyDirectHosts:        []string{"localhost", "127.0.0.1", "::1", "web.open-traffic.com", "token.shortxmax.com"},
 		TicketMode:              "cdp",
 		ExternalTicketURL:       "",
 		TicketWarmProfile:       true,

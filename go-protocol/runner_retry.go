@@ -32,3 +32,30 @@ func isRecoverableNetworkError(err error) bool {
 	}
 	return false
 }
+
+// isUserCodeExpiredErr 判断错误是否是「面板签发的 user_code 已过期」。
+//
+// MiniMax 侧的表现是：
+//   create-password login 失败: 1000021 Login failed, please try again later
+//   (... "invalid scoped login_redirect: biz error: code=2013,
+//    msg=user_code not found or expired")
+//
+// 这类失败不代表邮箱坏了，只是码的 TTL 到了（取票 + 收信经常拖过头），
+// 换一枚新码就能继续，不该把邮箱判死。
+func isUserCodeExpiredErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	marks := []string{
+		"user_code not found or expired",
+		"code=2013",
+		"invalid scoped login_redirect",
+}
+	for _, m := range marks {
+		if strings.Contains(s, m) {
+			return true
+		}
+	}
+	return false
+}

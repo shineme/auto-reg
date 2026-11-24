@@ -484,11 +484,27 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 	}
 
 	r.setStage("申请设备码", res.Email, workerID)
+	// 必须在申请设备码【之前】采集面板已有账号列表：
+	// 落库判断靠「和之前相比多出来的账号」。如果等授权完再采集，
+	// 面板落地快的账号会提前混进 baseline，于是被当成旧账号，永远等不到。
+	beforeUsers, _ := panel.ListMiniMaxUsers(ctx)
 	signIn, err := panel.StartPluginSignIn(ctx)
 	if err != nil {
-		// Try re-login once
-		_ = panel.Login(ctx)
-		signIn, err = panel.StartPluginSignIn(ctx)
+		// 面板偶发 502 / 连接被断（面板前面挂了网关，或面板正在重启）。
+		// 这类错误重试一次就好了，最多试 3 次，每次都重新登录刷新会话。
+		r.emitLog("info", fmt.Sprintf("[%d] 申请设备码失败（%v），重试", workerID, err))
+		for retry := 1; retry <= 3 && err != nil; retry++ {
+			if ctx.Err() != nil {
+				break
+			}
+			time.Sleep(2 * time.Second)
+			_ = panel.Login(ctx)
+			signIn, err = panel.StartPluginSignIn(ctx)
+			if err == nil {
+				r.emitLog("info", fmt.Sprintf("[%d] 申请设备码重试成功（第 %d 次）", workerID, retry))
+				break
+			}
+		}
 		if err != nil {
 			res.Error = "申请设备码失败: " + err.Error()
 			r.emitLog("error", res.Error)
@@ -513,32 +529,47 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 
 	r.setStage("获取风控票据", res.Email, workerID)
 	ticketRes, err := tp.AcquireTicket(ctx, res.Email, signIn.Code, signIn.URL)
-	if err != nil {
+	// 票据过短（<800 字节）说明 reCAPTCHA 没真正出票，只是回了个壳，
+	// 这种票发码必被拒（1200063）。当成一次失败，换出口重来。
+	shortTicket := func() bool {
+		return err == nil && ticketRes != nil && len(strings.TrimSpace(ticketRes.Ticket)) < 800
+	}
+	for retry := 1; retry <= 3 && (err != nil || shortTicket()); retry++ {
+		if err == nil && shortTicket() {
+			err = fmt.Errorf("票据异常（长度 %d，判定为无效票据）", len(ticketRes.Ticket))
+		}
 		// 取票据失败多为代理节点不响应（i/o timeout / connection reset），
 		// 属于可恢复错误：换出口重试，而不是直接放弃这个邮箱。
-		for retry := 1; retry <= 3 && err != nil; retry++ {
-			if !isRecoverableNetworkError(err) {
-				break
-			}
-			if ctx.Err() != nil {
-				break
-			}
-			r.emitLog("info", fmt.Sprintf("[%s] 取票据失败（%v），换出口重试 %d/3", res.Email, err, retry))
-			if dialer != nil {
-				// 这个出口连不上 Google，摘掉它，别再轮回到。
-				if name := accountDialer.MarkCurrentNodeDead(); name != "" {
-					r.emitLog("info", fmt.Sprintf("[%s] 摘除失效节点：%s", res.Email, name))
-				}
-				accountDialer.RotateSession()
-			}
-			time.Sleep(2 * time.Second)
-			ticketRes, err = tp.AcquireTicket(ctx, res.Email, signIn.Code, signIn.URL)
+		// "returned no ticket" 也是出口/节点问题：reCAPTCHA 的 challenge 脚本
+		// 没能跑完（节点慢、被墙、Chrome 启动异常），换出口重试有意义。
+		if !isRecoverableNetworkError(err) && !strings.Contains(err.Error(), "no ticket") &&
+			!strings.Contains(err.Error(), "无效票据") {
+			break
 		}
+		if ctx.Err() != nil {
+			break
+		}
+		r.emitLog("info", fmt.Sprintf("[%s] 取票据失败（%v），换出口重试 %d/3", res.Email, err, retry))
+		if dialer != nil {
+			// 这个出口连不上 Google，摘掉它，别再轮回到。
+			if name := accountDialer.MarkCurrentNodeDead(); name != "" {
+				r.emitLog("info", fmt.Sprintf("[%s] 摘除失效节点：%s", res.Email, name))
+			}
+			accountDialer.RotateSession()
+		}
+		time.Sleep(2 * time.Second)
+		ticketRes, err = tp.AcquireTicket(ctx, res.Email, signIn.Code, signIn.URL)
 	}
 	if err != nil {
 		res.Error = "获取票据失败: " + err.Error()
 		r.emitLog("error", res.Error)
 		_ = os.WriteFile(filepath.Join(cfg.OutputDir, "last-ticket-error.txt"), []byte(res.Error), 0o600)
+		finalizeHotmail("available", res.Error)
+		return res
+	}
+	if shortTicket() {
+		res.Error = fmt.Sprintf("票据异常（长度 %d，判定为无效票据）", len(ticketRes.Ticket))
+		r.emitLog("error", fmt.Sprintf("[%s] %s", res.Email, res.Error))
 		finalizeHotmail("available", res.Error)
 		return res
 	}
@@ -601,12 +632,34 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 	sendErr := mm.SendCode(ctx, res.Email, ticketRes.Ticket)
 	for attempt := 1; attempt <= 3 && sendErr != nil; attempt++ {
 		needRetry := strings.Contains(sendErr.Error(), "1200063")
-		if !needRetry {
+		// 网络瞬断（EOF / timeout / connection reset）：请求可能已经到达 MiniMax，
+		// 只是响应没回来。换出口重发一次即可，不该直接判失败。
+		isNetworkErr := isRecoverableNetworkError(sendErr)
+		if !needRetry && !isNetworkErr {
 			break
 		}
-		r.emitLog("info", fmt.Sprintf("[%s] 人机验证被拒(1200063)，换出口重取票据，第 %d/3 次", res.Email, attempt))
+		if needRetry {
+			r.emitLog("info", fmt.Sprintf("[%s] 人机验证被拒(1200063)，换出口重取票据，第 %d/3 次", res.Email, attempt))
+		} else {
+			r.emitLog("info", fmt.Sprintf("[%s] 发码请求网络异常（%v），换出口重试，第 %d/3 次", res.Email, sendErr, attempt))
+		}
 		if ctx.Err() != nil {
 			break
+		}
+		// 纯网络抖动（EOF / timeout）：请求大概率没发出去，
+		// 票据本身还有效。原样重试一次最快，
+		// 不值得为此重建代理桥 + Chrome（那要 60 秒）。
+		if isNetworkErr && !needRetry {
+			r.emitLog("info", fmt.Sprintf("[%s] 原连接重发一次", res.Email))
+			time.Sleep(1500 * time.Millisecond)
+			sendErr = mm.SendCode(ctx, res.Email, ticketRes.Ticket)
+			if sendErr == nil {
+				break
+			}
+			if !isRecoverableNetworkError(sendErr) {
+				break
+			}
+			// 同一连接重试还是失败，继续走下面的「换出口重建」流程。
 		}
 		// 1200063 是「票据无效」：换出口后必须重建整条链路
 		// （新的 sticky 会话 + 新的代理桥 + 新的 Chrome + 新的协议客户端），
@@ -709,18 +762,101 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 		if loginErr == nil {
 			break
 		}
-		if !strings.Contains(loginErr.Error(), "1200058") || attempt >= 2 {
+		isPasswordRejected := strings.Contains(loginErr.Error(), "1200058")
+		// 网络瞬断（EOF / timeout / connection reset）：请求可能已经到达 MiniMax，
+		// 只是响应没回来。这种情况必须原样重试（同一个验证码仍然有效），
+		// 不能当成密码被拒或直接放弃账号。
+		isNetworkErr := isRecoverableNetworkError(loginErr)
+		if !isPasswordRejected && !isNetworkErr {
+			break
+		}
+		if attempt >= (func() int {
+			if isPasswordRejected {
+				return 2
+			}
+			return 3
+		})() {
 			break
 		}
 		if ctx.Err() != nil {
 			break
 		}
-		r.emitLog("info", fmt.Sprintf("[%s] 1200058(密码被拒)，第 %d 次重试：换出口 IP（固定密码模式不换密码）", res.Email, attempt))
+		if isNetworkErr {
+			r.emitLog("info", fmt.Sprintf("[%s] 建密请求网络异常（%v），第 %d 次重试：换出口 IP", res.Email, loginErr, attempt))
+		} else {
+			r.emitLog("info", fmt.Sprintf("[%s] 1200058(密码被拒)，第 %d 次重试：换出口 IP（固定密码模式不换密码）", res.Email, attempt))
+		}
 		if accountDialer != nil && accountDialer.Enabled() {
 			accountDialer.RotateSession()
 			mm.http = NewMiniMaxClient(accountDialer, bridgeAddr, cfg.SignatureSalt, cfg.YySuffix).http
 		}
 		time.Sleep(2 * time.Second)
+	}
+	if loginErr != nil {
+		// 1000021 / biz code=2013 "user_code not found or expired"：
+		// 面板签发的 user_code 有 TTL，而我们的流程里取票（60s）+ 收信（60s+）
+		// 经常把它拖过期。这种情况不是邮箱坏了，只是码失效了——
+		// 向面板换一枚新码，用新码重新走「建密」。
+		if isUserCodeExpiredErr(loginErr) {
+			r.emitLog("info", fmt.Sprintf("[%s] user_code 已过期，向面板换新码重试", res.Email))
+			for retry := 1; retry <= 2 && loginErr != nil; retry++ {
+				if ctx.Err() != nil {
+					break
+				}
+				newSignIn, serr := panel.StartPluginSignIn(ctx)
+				if serr != nil {
+					r.emitLog("info", fmt.Sprintf("[%s] 换新码失败: %s", res.Email, serr.Error()))
+					loginErr = serr
+					break
+				}
+				newRedirect := "/oauth-authorize?user_code=" + url.QueryEscape(newSignIn.Code)
+				if parsedURL, perr := url.Parse(newSignIn.URL); perr == nil && parsedURL != nil && parsedURL.Path != "" {
+					newRedirect = parsedURL.Path
+					if parsedURL.RawQuery != "" {
+						newRedirect += "?" + parsedURL.RawQuery
+					}
+				}
+				// 新码要配新票据：票据和 user_code 是绑定的，
+				// 用旧码的票据去配合新码建密一定失败。
+				newTicket, terr := tp.AcquireTicket(ctx, res.Email, newSignIn.Code, newSignIn.URL)
+				if terr != nil {
+					r.emitLog("info", fmt.Sprintf("[%s] 换码后取票失败: %s", res.Email, terr.Error()))
+					loginErr = terr
+					break
+				}
+				mm.ReplaceSession(newTicket.Cookies, newTicket.UUID)
+				// 验证码已用过一次，重新发一封再取。
+				if sendErr2 := mm.SendCode(ctx, res.Email, newTicket.Ticket); sendErr2 != nil {
+					r.emitLog("info", fmt.Sprintf("[%s] 换码后重发验证码失败: %s", res.Email, sendErr2.Error()))
+					loginErr = sendErr2
+					break
+				}
+				mailHTTP := NewHotmailHTTPClient(35 * time.Second)
+				newCode, perr := PollHotmailCode(ctx, mailHTTP, hotmailAcc, time.Now().Add(-90*time.Second), 120*time.Second)
+				if perr != nil {
+					r.emitLog("info", fmt.Sprintf("[%s] 换码后取验证码失败: %s", res.Email, perr.Error()))
+					loginErr = perr
+					break
+				}
+				pwd := randomPassword()
+				if fp := strings.TrimSpace(cfg.FixedPassword); fp != "" {
+					pwd = fp
+				}
+				loginErr = mm.CreatePasswordLogin(ctx, res.Email, pwd, newCode, newRedirect)
+				if loginErr == nil {
+					// 换码成功：后续授权和落库都要用这枚新码。
+					signIn = newSignIn
+					loginRedirect = newRedirect
+					ticketRes = newTicket
+					verifyCode = newCode
+					res.UserCode = newSignIn.Code
+					res.SignInID = newSignIn.ID
+					r.emitLog("info", fmt.Sprintf("[%s] 换新码后建密成功", res.Email))
+				} else {
+					r.emitLog("info", fmt.Sprintf("[%s] 换新码后建密仍失败: %s", res.Email, loginErr.Error()))
+				}
+			}
+		}
 	}
 	if loginErr != nil {
 		if strings.Contains(loginErr.Error(), "1200058") {
@@ -770,9 +906,39 @@ func (r *ProtocolRunner) runOne(ctx context.Context, cfg Config, dialer *ProxyDi
 	r.emitLog("info", fmt.Sprintf("[%d] [%s] 授权成功，等待面板落库", workerID, res.Email))
 
 	r.setStage("等待面板绑定完成", res.Email, workerID)
-	beforeUsers, _ := panel.ListMiniMaxUsers(ctx)
 	// 多路并行时面板落库排队会更久，等待窗口放宽到 180s（锁内串行）
 	pollResp, providersUser, err := panel.WaitForBinding(ctx, signIn.ID, beforeUsers, 180*time.Second)
+	if err != nil {
+		// 面板落库超时：多数情况是面板这一侧的 signin 记录没落地（面板排队/限流），
+		// 账号本身在 MiniMax 侧已经授权成功。这里不直接放弃——
+		// 重新走一次「申请设备码 → 授权 → 等落库」，最多 2 次。
+		r.emitLog("info", fmt.Sprintf("[%d] [%s] 面板落库超时，重签一轮（第 %d/2 次）", workerID, res.Email, 1))
+		for retry := 1; retry <= 2 && err != nil; retry++ {
+			if ctx.Err() != nil {
+				break
+			}
+			newSignIn, serr := panel.StartPluginSignIn(ctx)
+			if serr != nil {
+				r.emitLog("info", fmt.Sprintf("[%d] [%s] 重新申请设备码失败: %s", workerID, res.Email, serr.Error()))
+				err = serr
+				continue
+			}
+			res.UserCode = newSignIn.Code
+			res.SignInID = newSignIn.ID
+			if aerr := mm.AuthorizeDevice(ctx, newSignIn.Code); aerr != nil {
+				r.emitLog("info", fmt.Sprintf("[%d] [%s] 重新授权失败: %s", workerID, res.Email, aerr.Error()))
+				err = aerr
+				continue
+			}
+			beforeUsers, _ = panel.ListMiniMaxUsers(ctx)
+			pollResp, providersUser, err = panel.WaitForBinding(ctx, newSignIn.ID, beforeUsers, 120*time.Second)
+			if err == nil {
+				r.emitLog("info", fmt.Sprintf("[%d] [%s] 重签后落库成功", workerID, res.Email))
+				break
+			}
+			r.emitLog("info", fmt.Sprintf("[%d] [%s] 重签后仍未落库（第 %d/2 次）: %s", workerID, res.Email, retry, err.Error()))
+		}
+	}
 	panel.CeremonyUnlock()
 	if err != nil {
 		res.Error = err.Error()
